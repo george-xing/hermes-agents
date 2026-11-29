@@ -523,12 +523,6 @@ class AmexActivationTests(BankTestCase):
 class ChaseActivationTests(BankTestCase):
     EXISTING, AMAZON = "Sapphire Reserve (...8423)", "Prime Visa (...0768)"
 
-    def setUp(self):
-        super().setUp()
-        old = cards_journal.Journal(self.path.parent / "2026-11-01T08-00-50Z.json")
-        old.prepare()
-        old.card("chase", "existing", card_id=self.EXISTING, status="completed")
-
     def chase(self):
         page, bank = self.logged_in("chase")
         page.selected = self.AMAZON  # Chase may remember the last card.
@@ -543,17 +537,18 @@ class ChaseActivationTests(BankTestCase):
         self.assertEqual((result["status"], result["activated"]), ("exhausted", 3))
         chase = self.data()["issuers"]["chase"]
         self.assertEqual({s: c["status"] for s, c in chase["cards"].items()},
-                         {"existing": "completed", "amazon": "completed"})
+                         {self.EXISTING: "completed", self.AMAZON: "completed"})
+        self.assertEqual(chase["required_cards"], [self.EXISTING, self.AMAZON])
         self.assertIn(f"chase::{self.AMAZON}::FIGG:2", {a["key"] for a in self.data()["activations"]})
         self.assertTrue(chase["offers_done"])
 
     def test_card_mismatch_stops_before_clicking(self):
         page, bank = self.chase()
         page.force_selected = self.AMAZON
-        result = bank.activate(card="existing")
+        result = bank.activate(card=self.EXISTING)
         self.assertEqual(result["status"], "card_mismatch")
         self.assertEqual(page.chase_clicks, [])
-        existing = self.data()["issuers"]["chase"]["cards"]["existing"]
+        existing = self.data()["issuers"]["chase"]["cards"][self.EXISTING]
         self.assertEqual((existing["status"], existing["scan"]), ("partial", "card_mismatch"))
 
     def test_unverified_chase_click_stops_and_is_never_repeated(self):
@@ -561,11 +556,39 @@ class ChaseActivationTests(BankTestCase):
         page.chase_cards[self.EXISTING] = [("CDLX:1", "Shop A\n10% cash back", False),
                                            ("CDLX:4", "Shop D\n10% cash back", True)]
         self.assertEqual(bank.activate()["status"], "unverified")
-        result = self.bank(page).activate(card="existing")
+        result = self.bank(page).activate(card=self.EXISTING)
         self.assertEqual((result["status"], result["activated"], result["uncertain"]), ("exhausted", 1, 1))
         self.assertEqual(page.chase_clicks, ["CDLX:1", "CDLX:4"])
         # The uncertain click keeps the card from counting as covered.
-        self.assertEqual(self.data()["issuers"]["chase"]["cards"]["existing"]["status"], "partial")
+        self.assertEqual(self.data()["issuers"]["chase"]["cards"][self.EXISTING]["status"], "partial")
+
+    def test_every_card_in_the_switcher_is_covered(self):
+        page, bank = self.chase()
+        freedom = "Freedom Unlimited (...1234)"
+        page.chase_cards[freedom] = [("CDLX:9", "Shop F\n3% cash back", True)]
+        result = bank.activate()
+        self.assertEqual((result["status"], result["activated"]), ("exhausted", 4))
+        chase = self.data()["issuers"]["chase"]
+        self.assertEqual(chase["required_cards"], [self.EXISTING, self.AMAZON, freedom])
+        self.assertEqual(chase["cards"][freedom]["activations"], 1)
+        self.assertTrue(chase["offers_done"])
+        text = cb.roundup(self.path)
+        self.assertIn(f"{freedom} — 1 activated", text)
+
+    def test_card_list_is_read_once_per_run(self):
+        page, bank = self.chase()
+        bank.activate()
+        page.chase_cards["Ink Business (...5555)"] = [("CDLX:7", "Shop I\n2% cash back", True)]
+        self.bank(page).activate()
+        self.assertNotIn("Ink Business (...5555)", self.data()["issuers"]["chase"]["required_cards"])
+
+    def test_a_card_that_cannot_be_selected_stops_before_clicking(self):
+        page, bank = self.chase()
+        page.force_selected = self.AMAZON
+        page.selected = None
+        result = bank.activate()
+        self.assertEqual(result["status"], "card_mismatch")
+        self.assertEqual(page.chase_clicks, [])
 
 
 class SignOutTests(BankTestCase):

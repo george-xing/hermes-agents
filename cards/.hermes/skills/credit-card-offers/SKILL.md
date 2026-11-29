@@ -118,8 +118,9 @@ For `needs_judgment` you may retry the same method with
 override is recorded and flagged in the roundup. Never override to bypass a
 refusal, and never write your own login or activation click code.
 
-Chase covers two card scopes, `existing` (baseline from earlier journals) and
-`amazon` (Amazon/Prime Visa); `activate()` handles both and the card switcher.
+Chase covers every card in its card switcher (read once per run into
+`required_cards`); `activate()` goes through them one by one. To resume one
+card, pass its exact masked label as `card`.
 Amex is the selected card only.
 
 ## Budget and stopping
