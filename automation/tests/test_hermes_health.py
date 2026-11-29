@@ -89,6 +89,15 @@ class HealthTests(unittest.TestCase):
             fresh.write_text("truncated")
             self.assertEqual(health.latest_journal(directory)[1]["status"], "invalid_journal")
 
+    def test_deals_diagnostic_is_not_a_journal(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            journal = directory / "2026-11-14T08-00-40Z.json"
+            journal.write_text(json.dumps(completed()))
+            diagnostic = directory / "2026-11-14T08-00-40Z-deals-diag.json"
+            diagnostic.write_text(json.dumps({"verdict": "ready"}))
+            self.assertEqual(health.latest_journal(directory)[0], journal)
+
     def test_historical_cleanup_does_not_hide_newer_run(self):
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)

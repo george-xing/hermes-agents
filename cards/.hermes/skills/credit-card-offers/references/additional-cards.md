@@ -31,6 +31,12 @@ known pop-ups, follows only BofA's own Cash Back Deals redirect
 waits up to 45 s for offer tiles (`[data-testid^="offerTile-"]`, Daily
 Essentials `small-upside-offer-` / `gridUpsideOfferTile-`) or an explicit empty
 state. It returns `{status, reached, tiles, sections_loading, reason}`.
+During that same 45 s budget it scrolls each unresolved section into view,
+one per poll, and records `deals_scroll_visits`. It cycles among sections so
+one stuck section cannot prevent the others from loading. This is needed when
+Chrome renders normally: on 2026-11-15/16 the shim correctly stayed native,
+but Brands You'll Love, Local Dining Deals and Activated by You were below
+the viewport and never fetched. Scrolling clicks no offers.
 
 Why it needs a shim (diagnosed 2026-11-10): the cards Chrome sits behind the
 mini's lock screen, so its tabs are `hidden` and never render. The Deals site
@@ -40,8 +46,8 @@ section stayed "Loading …" (2026-10-30, 11-05, 11-09) although the site had
 accepted the BofA session (it showed the reward balance). `open_deals()`
 registers `DEALS_SHIM_JS` on the bank tab's CDP session for this one
 navigation and removes it in `finally`. On `deals.merchant-rewards.com` and only
-while the page is hidden, it reports observed elements as visible and drives
-animation frames from a 16 ms timer. It overrides nothing else and makes no
+while the page is hidden or native animation frames stall, it reports observed
+elements as visible and drives animation frames from a 16 ms timer. It overrides nothing else and makes no
 network or DOM changes. Chrome only runs such a script on a session with the
 Page domain enabled; the first live try (2026-11-13) skipped that and the shim
 never ran, so `open_deals()` now enables it first.
@@ -66,6 +72,33 @@ with `PUT /activate-offer/<id>` behind an "Activate" button that turns into
 "Activated". A tile opens the offer details. Inspect read-only first, then use
 `activate_one` with a `verified_js` that reads that offer's DOM state
 ("Activated" on its own control). Never wait on animations.
+
+### Read details before deciding an offer is blocked
+
+The hub tiles contain a headline and an icon badge, not the terms. On
+2026-11-14/16 the agent stopped at these tiles with "terms not visible" instead
+of opening the details. After the sections load, collect the distinct
+`a[data-testid^="offerTile-"]` links, their text and badges. Their observed
+hrefs are same-origin `/offers/<id>` detail pages. Within the session opened
+by `open_deals()`, use `goto_url` on those exact observed detail URLs to read
+the current terms and control labels. This is navigation, not activation;
+never guess IDs, follow merchant links, or click Activate & shop to read terms.
+Batch a few detail reads per call and retain the inventory so returning to the
+hub is unnecessary. Poll for the matching detail page's text after navigation;
+a previous offer's text or a Loading shell is not evidence for the next offer.
+
+Badge class fragments observed on 2026-11-14 are `autoEnrolledBadge`,
+`activateBadge` and `shopBadge`. These help prioritize detail reads; an icon
+or class name alone does not establish eligibility or activation. The details
+can explicitly say **Your offer is active** even when the tile has an activation
+badge (observed 2026-11-15). Count that as already active, never as a new
+activation. Paramount+ and BJ's had **Activate & shop** and activation-relative
+45-day terms; defer them under the existing link/timer policy. Read the current
+terms each run rather than assuming those merchants keep the same offers.
+
+If details still cannot be read, record `review_note` with the specific missing
+evidence and leave the issuer partial. Missing terms on the hub alone are a
+reason to open the details, not a reason to end the review.
 
 Alaska branding may appear as Atmos Rewards: verify the card and masked last
 four. Travel merchants may exclude travel co-branded cards. If enrollment,
@@ -106,7 +139,9 @@ on the Deals site, which has no sign-out of its own.
 
 Record the rest with the journal (`from cards_journal import Journal`):
 `journal.issuer("bofa", deferred=[{merchant, deal, reason}, ...])` for
-policy-deferred offers, and `journal.issuer("bofa", offers_done=True)` only
+policy-deferred offers, `journal.issuer("bofa", already_active=[{offer_id,
+merchant, deal}, ...])` for distinct offers explicitly shown as active, and
+`journal.issuer("bofa", offers_done=True)` only
 after every visible offer was classified and nothing was unreadable. Then call
 `sign_out()`; without `offers_done` the issuer ends `partial`. Correctly
 deferred offers do not make an otherwise complete review fail; an unreadable
