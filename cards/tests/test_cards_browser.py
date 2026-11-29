@@ -62,6 +62,8 @@ class FakePage:
         # BofA Deals: links on the account page, then one probe per poll after navigating (last repeats).
         self.deals_links = [DEALS_HREF]
         self.deals_probes = []
+        self.deals_scrolls = []
+        self.scroll_error = None
         self.goto_error = None
         self.scripts, self.removed_scripts, self.cdp_sessions = {}, [], []
         self.events = []              # What drain_events() hands back once after navigation.
@@ -163,6 +165,14 @@ class FakePage:
             return list(self.deals_links)
         if expr == cb.DEALS_FRAME_JS:
             return self.frame_state
+        if starts(expr, cb.DEALS_SCROLL_JS):
+            if self.scroll_error:
+                raise self.scroll_error
+            visits = json.loads(expr[expr.rindex('})(') + 3:-1])
+            pending = self.deals_probes[0].get('loading', [])
+            section = min(pending, key=lambda name: visits.get(name, 0)) if pending else None
+            self.deals_scrolls.append(section)
+            return section
         if expr == cb.DEALS_PROBE_JS:
             probe = self.deals_probes.pop(0) if len(self.deals_probes) > 1 else self.deals_probes[0]
             if isinstance(probe, Exception):
@@ -670,6 +680,55 @@ class DealsTests(BankTestCase):
     def loading(self, *names, tiles=0):
         return {"origin": DEALS, "tiles": tiles, "loading": list(names), "empty": False, "expired": False}
 
+    def test_below_fold_sections_load_after_scrolling(self):
+        page, bank = self.signed_in_bofa()
+        page.deals_probes = [self.loading("Brands You'll Love", "Local Dining Deals", tiles=10)]
+        original_js = page.js
+
+        def js(expr):
+            result = original_js(expr)
+            if starts(expr, cb.DEALS_SCROLL_JS) and result:
+                page.deals_probes[0]['loading'].remove(result)
+                page.deals_probes[0]['tiles'] += 12
+            return result
+
+        page.js = js
+        bank = self.bank(page)
+        result = bank.open_deals()
+        self.assertEqual((result['status'], result['tiles'], result['sections_loading']),
+                         ('deals_ready', 34, []))
+        self.assertEqual(page.deals_scrolls, ["Brands You'll Love", "Local Dining Deals"])
+        self.assertEqual(self.data()['issuers']['bofa']['deals_scroll_visits'],
+                         {"Brands You'll Love": 1, "Local Dining Deals": 1})
+        self.assertFalse(self.data()['issuers']['bofa'].get('offers_done'))
+
+    def test_stuck_section_does_not_starve_later_sections_or_extend_deadline(self):
+        page, bank = self.signed_in_bofa()
+        page.deals_probes = [self.loading('Brands', 'Dining', 'Activated', tiles=10)]
+        started = page.now
+        result = bank.open_deals()
+        self.assertEqual(page.deals_scrolls[:6], ['Brands', 'Dining', 'Activated'] * 2)
+        self.assertEqual(result['sections_loading'], ['Brands', 'Dining', 'Activated'])
+        self.assertEqual(page.now - started, cb.DEALS_SECONDS)
+        self.assertFalse(self.data()['issuers']['bofa'].get('offers_done'))
+
+    def test_scroll_context_error_keeps_partial_result_and_cleanup(self):
+        page, bank = self.signed_in_bofa()
+        page.deals_probes = [self.loading('Brands')]
+        page.scroll_error = RuntimeError('context destroyed')
+        self.assertEqual(bank.open_deals()['status'], 'deals_not_loaded')
+        self.assertEqual(page.removed_scripts, ['1'])
+
+    def test_scroll_is_not_attempted_for_wrong_origin_expired_or_ready_pages(self):
+        for probe in ({'origin': 'https://secure.bankofamerica.com', 'loading': ['Brands']},
+                      dict(self.loading('Brands'), expired=True), self.loading(tiles=2)):
+            with self.subTest(probe=probe):
+                self.setUp()
+                page, bank = self.signed_in_bofa()
+                page.deals_probes = [probe]
+                bank.open_deals()
+                self.assertEqual(page.deals_scrolls, [])
+
     def test_ready_page_is_verified_and_the_shim_is_removed_on_the_same_session(self):
         page, bank = self.signed_in_bofa(PROFILE_REVIEW)
         page.deals_probes = [RuntimeError("context destroyed"), {"origin": "https://secure.bankofamerica.com"},
@@ -832,6 +891,16 @@ class DealsTests(BankTestCase):
 
 
 class RoundupTests(BankTestCase):
+    def test_bofa_review_blocker_and_already_active_are_reported_without_new_activations(self):
+        self.journal.issuer('bofa', status='partial', offers_page_verified=True,
+                            already_active=[{'offer_id': '123', 'merchant': 'Shop', 'deal': '4% back'}],
+                            review_note='Offer 456: eligible card could not be verified in the detail terms.')
+        text = cb.roundup(self.path)
+        self.assertIn('BofA: 0 activated [partial]', text)
+        self.assertIn('BofA: 1 offer(s) already active; no new activation.', text)
+        self.assertIn('BofA review: Offer 456: eligible card could not be verified in the detail terms.', text)
+        self.assertIn('Total: nothing new activated.', text)
+
     def test_grouped_details_distinguish_identical_offers_by_card(self):
         data = {"status": "partial", "started_at": "2026-11-08T08:00:00+00:00",
                 "issuers": {"chase": {"status": "completed", "cards": {

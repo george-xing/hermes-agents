@@ -316,6 +316,22 @@ DEALS_PROBE_JS = """(() => {
           expired: /session (has )?expired/i.test(body)};
 })()"""
 
+# When Chrome is rendering normally the shim correctly leaves observers alone, but sections below
+# the viewport still need scrolling (2026-11-15/16). Visit one unresolved section per poll, fairly,
+# so a stuck first section cannot starve the others. Scrolling never clicks a tile or changes consent.
+DEALS_SCROLL_JS = """((visits) => {
+  if (location.origin !== 'https://deals.merchant-rewards.com') return null;
+  const pending = [...document.querySelectorAll('[data-testid^="section-"] *')]
+    .filter((e) => e.children.length === 0 && /^Loading (?!more offers).+/.test((e.textContent || '').trim())
+      && e.getClientRects().length > 0 && getComputedStyle(e).visibility !== 'hidden')
+    .map((e) => ({element: e, name: e.textContent.trim().slice(8).trim()}));
+  pending.sort((a, b) => (visits[a.name] || 0) - (visits[b.name] || 0));
+  if (!pending.length) return null;
+  const {element, name} = pending[0];
+  element.scrollIntoView({behavior: 'instant', block: 'center', inline: 'nearest'});
+  return name;
+})(%s)"""
+
 # Installed only by open_deals() for one navigation. The Deals site fetches each offer section only
 # once an IntersectionObserver reports it on screen, and a window behind the lock screen never renders,
 # so neither those callbacks nor requestAnimationFrame ever run (diagnosed 2026-11-10). A hidden tab is
@@ -1019,6 +1035,7 @@ class Bank:
             return self._judgment("open_deals", "no Cash Back Deals link to BofA's offers redirect")
         script = None
         probe, verdict, diag = {}, "not_there", None
+        scroll_visits = {}
         try:
             # Without Page.enable on this session Chrome never runs added scripts: on 2026-11-13 the live
             # Deals page stayed Loading with the shim "installed", and the mock reproduced it.
@@ -1046,6 +1063,13 @@ class Bank:
                 verdict = cards_journal.classify_deals(probe)
                 if verdict in ("ready", "empty", "expired"):
                     break
+                if verdict == "loading" and self.clock() + 3 < deadline:
+                    try:
+                        section = self._js(DEALS_SCROLL_JS % json.dumps(scroll_visits))
+                        if section:
+                            scroll_visits[section] = scroll_visits.get(section, 0) + 1
+                    except Exception:
+                        pass  # A redirect can destroy this context too; the next probe decides.
             keep()
             diag = self._deals_diagnostics(session, verdict, events)  # While the shim's counters still exist.
         finally:
@@ -1056,6 +1080,7 @@ class Bank:
                 except Exception:
                     removed = False  # Recorded; the shim only ever acts on the hidden Deals host.
                 self.journal.issuer(self.issuer, deals_shim_removed=removed)
+            self.journal.issuer(self.issuer, deals_scroll_visits=scroll_visits)
         tiles, loading = probe.get("tiles", 0), probe.get("loading", [])
         if diag:
             self.journal.issuer(self.issuer, deals_diag=diag)
@@ -1279,6 +1304,10 @@ def render(data, limit=LIMIT):
             notes.append(f"{bank}: {len(uncertain)} click(s) not verified; not retried.")
         if issuer.get("deferred"):
             notes.append(f"{bank}: {len(issuer['deferred'])} offer(s) left for shopping time (timed/link/slot).")
+        if issuer.get("already_active"):
+            notes.append(f"{bank}: {len(issuer['already_active'])} offer(s) already active; no new activation.")
+        if issuer.get("review_note"):
+            notes.append(f"{bank} review: {issuer['review_note'][:400]}")
         if issuer.get("bonus_review"):
             review = issuer["bonus_review"]
             notes.append(f"{bank} bonus review {review.get('month', '')}: {review.get('status', '')}"

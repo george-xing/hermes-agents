@@ -35,7 +35,9 @@ def role(job):
 
 
 def latest_journal(directory=CARDS_STATE):
-    files = list(directory.glob("*.json"))
+    # BofA writes a separate diagnostic JSON alongside the actual run journal.
+    files = [path for path in directory.glob("*.json")
+             if not path.name.endswith("-deals-diag.json")]
     if not files:
         return None, None
     candidates = []

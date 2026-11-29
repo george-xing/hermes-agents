@@ -100,7 +100,7 @@ Login item (Chase item must allow `https://secure.chase.com`, Amex
 | `offers_ready` / `signed_in` (BofA) | Offers (BofA: `open_deals()`). |
 | `clear`, `dismissed` (pop-up) | Continue; a dismissed pop-up is recorded and reported. |
 | `interstitial_blocked` | Unknown pop-up or no safe dismiss control; nothing was clicked. Issuer done (partial, recorded); sign out. |
-| `deals_ready`, `deals_empty` (BofA) | Deals page loaded; classify and activate per additional-cards.md. `sections_loading` non-empty means do not set `offers_done`. |
+| `deals_ready`, `deals_empty` (BofA) | Read the observed offer detail links and classify per additional-cards.md; hub tiles omit terms. `sections_loading` non-empty means do not set `offers_done`. |
 | `deals_not_loaded` (BofA) | Recorded with the sections still loading. Issuer done; sign out (it returns to BofA first). |
 | `mfa`, `rejected`, `captcha`, `blocked_fields_hidden` | Issuer done; it is recorded. Next issuer. |
 | `skipped_budget` | Issuer and every later one are skipped. Go to roundup. |
