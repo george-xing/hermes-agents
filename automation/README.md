@@ -2,7 +2,13 @@
 
 Checks every enabled job at 09:00 in the gateway's local timezone (New York on
 this Mac). Healthy days skip the model and notification. Failures wake the
-`hermes-maintenance` skill to diagnose, patch, test and rerun supported workflows.
+`hermes-maintenance` skill to diagnose, propose fixes, test and rerun supported workflows.
+
+The gate (`check --record`) wakes the agent only for issues it hasn't reported in
+the last week, plus once when an issue reaches three nights in a row. A manual
+`check` never records anything. The agent ends with `brief`, which renders the
+Telegram message in a fixed layout: Needs you, Fixed, Fix proposed, Still
+failing, Healthy, with how many nights each problem has lasted.
 
 The health check combines Hermes execution/delivery status with the latest
 cards journal. A partial bank run counts as a failure even when an older cron
@@ -13,6 +19,7 @@ rejection requires human action.
 ```sh
 ~/.hermes/hermes-agent/venv/bin/python automation/bin/install_maintenance.py --deliver telegram:YOUR_CHAT_ID
 ~/.hermes/hermes-agent/venv/bin/python automation/bin/hermes_health.py check
+~/.hermes/hermes-agent/venv/bin/python automation/bin/hermes_health.py brief   # today's Telegram message
 ~/.hermes/hermes-agent/venv/bin/python automation/bin/hermes_health.py test cards
 ~/.hermes/hermes-agent/venv/bin/python automation/bin/hermes_health.py retry JOB_ID
 ```

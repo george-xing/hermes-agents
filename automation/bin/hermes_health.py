@@ -35,11 +35,17 @@ def role(job):
 
 
 def latest_journal(directory=CARDS_STATE):
+    candidates = journal_candidates(directory)
+    if not candidates:
+        return None, None
+    return candidates[0][3], candidates[0][4]
+
+
+def journal_candidates(directory=CARDS_STATE):
+    """Run journals, newest first: (sort time, mtime, name, path, data)."""
     # BofA writes a separate diagnostic JSON alongside the actual run journal.
     files = [path for path in directory.glob("*.json")
              if not path.name.endswith("-deals-diag.json")]
-    if not files:
-        return None, None
     candidates = []
     for path in files:
         modified = path.stat().st_mtime
@@ -54,8 +60,40 @@ def latest_journal(directory=CARDS_STATE):
         # Missing/corrupt timestamps fall back to mtime, failing closed.
         candidates.append((started.timestamp() if started else modified,
                            modified, str(path), path, data))
-    _, _, _, path, data = max(candidates, key=lambda item: item[:3])
-    return path, data
+    return sorted(candidates, key=lambda item: item[:3], reverse=True)
+
+
+def issuer_keys(journal):
+    """Card issues plus 'issuer=status' for each unfinished issuer, so a streak can tell
+    'BofA stuck at verification' apart from 'BofA stuck on a pop-up' the week before."""
+    keys = set(card_issues(journal))
+    for name, issuer in (journal or {}).get("issuers", {}).items():
+        if isinstance(issuer, dict) and issuer.get("status") not in ("completed", None):
+            keys.add(f"{name}={issuer['status']}")
+    return keys
+
+
+def issue_streaks(directory=CARDS_STATE, limit=60):
+    """How many nights in a row each cards issue has shown up, counting back from the latest run.
+
+    The maintenance agent used to look at each morning on its own and call the same failure a
+    'safety stop' 17 days running (Amex unconfirmed clicks, 2026-11-12..29) without ever treating it
+    as a defect. Only the newest run of each night counts, so a manual retry can't break a streak."""
+    nights = {}
+    for sort_time, _, _, _, data in journal_candidates(directory)[:limit]:
+        nights.setdefault(datetime.fromtimestamp(sort_time, timezone.utc).date(), data)
+    streaks, alive, previous = {}, None, None
+    for night in sorted(nights, reverse=True):
+        if previous and (previous - night).days > 1:
+            break  # a night with no run at all ends every streak
+        keys = issuer_keys(nights[night])
+        alive = keys if alive is None else alive & keys
+        if not alive:
+            break
+        for key in alive:
+            streaks[key] = {"nights": streaks.get(key, {}).get("nights", 0) + 1, "since": night.isoformat()}
+        previous = night
+    return streaks
 
 
 def card_issues(journal):
@@ -121,9 +159,23 @@ def snapshot():
     executions = latest_executions([j["id"] for j in jobs])
     path, journal = latest_journal()
     results = [assess(j, executions.get(j["id"]), journal) for j in jobs]
+    for job, result in zip(jobs, results):
+        if result["issues"]:
+            result["failure_streak"] = job.get("failure_streak") or 0
+            result["error_tail"] = error_tail(job.get("last_error"))
     report = {"jobs": results, "wakeAgent": any(j["issues"] for j in results)}
     if path:
         report["cards_journal"] = str(path)
+    cards = next((r for r in results if r["role"] == "cards" and r["issues"]), None)
+    if cards:
+        try:
+            streaks = issue_streaks()
+        except Exception:  # history is a nicety; never let it break the gate
+            streaks = {}
+        report["streaks"] = {k: v for k, v in streaks.items() if k in cards["issues"] or "=" in k}
+        report["persistent"] = sorted(f"{cards['id']}:{issue}" for issue in cards["issues"]
+                                      if issue not in GENERIC_ISSUES
+                                      and streaks.get(issue, {}).get("nights", 0) >= PERSISTENT_NIGHTS)
     heartbeat = HERMES / "cron/ticker_last_success"
     try:
         age = datetime.now(timezone.utc).timestamp() - float(heartbeat.read_text())
@@ -134,18 +186,35 @@ def snapshot():
     return report
 
 
+def error_tail(error, width=110):
+    """Last meaningful line of a job's error (a traceback ends with the exception), shortened."""
+    lines = [line.strip() for line in str(error or "").splitlines() if line.strip()]
+    if not lines:
+        return ""
+    tail = lines[-1]
+    return tail if len(tail) <= width else tail[:width - 1].rstrip() + "…"
+
+
 REALERT_AFTER = timedelta(days=7)
 ALERTED = STATE / "alerted.json"
+PERSISTENT_NIGHTS = 3
+# Symptoms every failed cards night has; the specific issuer issues say what actually broke.
+GENERIC_ISSUES = {"scheduler_failed", "execution_failed", "cards_partial", "cards_unresolved_failures"}
 
 
-def quiet_known(report, store=ALERTED, now=None):
+def quiet_known(report, store=ALERTED, now=None, record=True):
     """Wake maintenance only for an issue it hasn't reported in the last week.
 
     The 09:00 job used to wake every day for the same cards partial and send a second Telegram
     message saying what the 03:00 roundup already said (30 days in a row to 2026-11-29). Issues are
-    remembered per job; one that clears and comes back alerts again. A broken checker still wakes."""
+    remembered per job; one that clears and comes back alerts again. A broken checker still wakes.
+
+    An issue that reaches PERSISTENT_NIGHTS in a row counts as new once more (`id:issue@persistent`),
+    so maintenance gets one wake to treat it as a defect rather than a one-off. Only the scheduled
+    run records (`record`): a manual `check` used to mark issues as reported that nobody was told about."""
     now = now or datetime.now(timezone.utc)
     current = {f"{job['id']}:{issue}" for job in report.get("jobs", []) for issue in job.get("issues", [])}
+    current.update(key + "@persistent" for key in report.get("persistent", []))
     if report.get("scheduler_issue"):
         current.add("scheduler:" + report["scheduler_issue"])
     try:
@@ -161,8 +230,129 @@ def quiet_known(report, store=ALERTED, now=None):
     if report.get("wakeAgent"):
         remembered.update({i: now.isoformat() for i in current})
         report["new_issues"] = fresh
-    atomic_json(store, remembered)
+    if record:
+        atomic_json(store, remembered)
     return report
+
+
+BANKS = {"chase": "Chase", "amex": "Amex", "bofa": "BofA"}
+JOB_LABELS = {"cards": "Card offers", "twitter": "Twitter digest", "agentmail": "AgentMail"}
+JOB_ISSUES = {
+    "scheduler_failed": "last run failed", "execution_failed": "last run failed",
+    "execution_unknown": "last run ended without a result", "execution_stuck": "has been running for over an hour",
+    "delivery_failed": "ran, but its message wasn't delivered", "schedule_overdue": "is more than an hour overdue",
+    "missing_cards_journal": "no record of last night's run", "cards_journal_stale": "last night's run left no record",
+}
+SCHEDULER_ISSUES = {"ticker_stale": "Hermes scheduler hasn't ticked for over 10 minutes",
+                    "ticker_health_unknown": "can't tell whether the Hermes scheduler is ticking"}
+
+
+def _streak_text(streak):
+    if not streak or streak.get("nights", 1) <= 1:
+        return "first night"
+    since = datetime.fromisoformat(streak["since"]).strftime("%b %-d")
+    return f"{streak['nights']} nights in a row, since {since}"
+
+
+def _issuer_line(name, issuer, issues, journal, streaks):
+    """(needs George?, one line) for an unfinished bank. Says what happened, how long, what's next."""
+    bank, status = BANKS.get(name, name.title()), str(issuer.get("status") or "missing")
+    action = None
+    if status == "held_mfa":
+        what = "sign-ins paused after repeated identity checks"
+        action = ("Log in once by hand in the cards Chrome, tick 'remember this device', "
+                  "then touch bofa-resume (steps in the 3 AM report).")
+    elif "mfa" in status or "verification" in status:
+        what = "stopped at identity verification"
+        action = "Log in once by hand in the cards Chrome and pass the check."
+    elif "reject" in status:
+        what = "login rejected"
+        action = "Check its saved login in the AI agents vault."
+    elif "captcha" in status:
+        what = "stopped at a CAPTCHA"
+        action = "Log in once by hand in the cards Chrome."
+    elif status == "missing":
+        what = "didn't run"
+    else:
+        reasons = [f.get("reason") for f in journal.get("failures", [])
+                   if isinstance(f, dict) and f.get("issuer") == name and not f.get("resolved")
+                   and f.get("reason") and f.get("reason") != f.get("status")]
+        what = reasons[0] if reasons else ("finished" if status == "completed" else "didn't finish")
+    details = [what] if status != "completed" or not issues else []
+    if name + "_uncertain_click" in issues:
+        offer = str(issuer.get("pending_offer", "")).split("::")
+        title = offer[1].split(" - ")[0].strip() if len(offer) > 1 else "one offer"
+        details.append(f"click on {title} not confirmed")
+    if name + "_card_coverage_incomplete" in issues:
+        details.append("not every card checked")
+    if name + "_signout_unverified" in issues and action is None:
+        details.append("sign-out not confirmed")
+    streak = streaks.get(f"{name}={status}") or streaks.get(f"{name}_incomplete") \
+        or next((streaks[i] for i in issues if i in streaks), None)
+    when = _streak_text(streak)
+    if action:
+        return True, f"{bank} {what} ({when}). {action}"
+    nxt = " Tonight's run checks whether it was added." if name + "_uncertain_click" in issues else ""
+    return False, f"{bank}: {', '.join(details)} ({when}).{nxt}"
+
+
+def render_brief(report, journal=None, notes=None, now=None):
+    """The Telegram message, laid out the same way every time: what needs George, what maintenance
+    fixed or proposes, what is still broken but needs nobody, and what is healthy. Returns [SILENT]
+    when there is nothing to say. The agent's own outcomes come in through `notes`."""
+    now = (now or datetime.now(timezone.utc)).astimezone()
+    notes = notes if isinstance(notes, dict) else {}
+    journal = journal or {}
+    streaks = report.get("streaks", {})
+    needs = [str(x) for x in notes.get("needs_you", [])]
+    fixed = [str(x) for x in notes.get("fixed", [])]
+    proposed = [str(x) for x in notes.get("proposed", [])]
+    failing = [str(x) for x in notes.get("still_failing", [])]
+    healthy = []
+    for job in report.get("jobs", []):
+        label = JOB_LABELS.get(job.get("role"), job.get("name") or job["id"])
+        issues = job.get("issues", [])
+        if not issues:
+            healthy.append(label)
+            continue
+        if job.get("role") == "cards":
+            issuers = journal.get("issuers", {})
+            # card_issues() already names every unfinished bank (and leaves out a known BofA hold).
+            names = sorted({i.split("_", 1)[0] for i in issues if i.split("_", 1)[0] in BANKS})
+            for name in names:
+                mine = [i for i in issues if i.startswith(name + "_")]
+                needs_george, line = _issuer_line(name, issuers.get(name, {}), mine, journal, streaks)
+                (needs if needs_george else failing).append(line)
+            other = [JOB_ISSUES[i] for i in issues if i in JOB_ISSUES and i not in ("scheduler_failed", "execution_failed")]
+            if other or not names:
+                failing.append(f"{label}: {', '.join(other) or 'last run failed'}.")
+            continue
+        what = list(dict.fromkeys(JOB_ISSUES.get(i, i.replace("_", " ")) for i in issues))
+        runs = job.get("failure_streak") or 0
+        when = f"{runs} runs in a row" if runs > 1 else "first time"
+        tail = f" Error: {job['error_tail']}" if job.get("error_tail") else ""
+        failing.append(f"{label}: {', '.join(what)} ({when}).{tail}")
+    if report.get("scheduler_issue"):
+        failing.append(SCHEDULER_ISSUES.get(report["scheduler_issue"], report["scheduler_issue"]) + ".")
+    if report.get("checker_error"):
+        failing.append(f"The health check itself crashed ({report['checker_error']}).")
+    if not (needs or fixed or proposed or failing):
+        return SILENT
+    counts = [f"{len(needs)} need{'s' if len(needs) == 1 else ''} you" if needs else "",
+              f"{len(fixed)} fixed" if fixed else "",
+              f"{len(proposed)} fix{'es' if len(proposed) > 1 else ''} to review" if proposed else "",
+              f"{len(failing)} still failing" if failing else ""]
+    lines = [f"🔧 **Hermes maintenance, {now:%a %b %-d}**: " + ", ".join(c for c in counts if c)]
+    for title, items in (("Needs you", needs), ("Fixed", fixed),
+                         ("Fix proposed, not applied", proposed), ("Still failing, nothing for you to do", failing)):
+        if items:
+            lines += ["", f"**{title}**"] + [f"• {item}" for item in items]
+    if healthy:
+        lines += ["", "✅ Healthy: " + ", ".join(healthy)]
+    return "\n".join(lines)
+
+
+SILENT = "[SILENT]"
 
 
 def atomic_json(path, value):
@@ -275,17 +465,26 @@ def rerun(job_id):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=["check", "retry", "test", "dependency-check"])
+    parser.add_argument("action", choices=["check", "brief", "retry", "test", "dependency-check"])
     parser.add_argument("target", nargs="?")
+    parser.add_argument("--record", action="store_true",
+                        help="check: remember these issues as reported (only the scheduled gate does this)")
+    parser.add_argument("--notes", type=Path, help="brief: JSON with fixed/proposed/needs_you/still_failing lists")
     args = parser.parse_args()
     if args.action == "check":
         # Hermes's wake gate parses the final nonempty line as one JSON object.
         try:
-            report = quiet_known(snapshot())
+            report = quiet_known(snapshot(), record=args.record)
         except Exception as error:
             # A broken checker must wake maintenance, not silently suppress it.
             report = {"wakeAgent": True, "checker_error": type(error).__name__}
         print(json.dumps(report))
+    elif args.action == "brief":
+        report = snapshot()
+        path = report.get("cards_journal")
+        journal = json.loads(Path(path).read_text()) if path else None
+        notes = json.loads(args.notes.read_text()) if args.notes else None
+        print(render_brief(report, journal, notes))
     elif args.action == "retry":
         return rerun(args.target)
     elif args.action == "test":
