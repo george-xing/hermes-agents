@@ -35,7 +35,7 @@ class AmexReconcileTests(EarlierRuns):
     def test_reports_whether_last_runs_unconfirmed_clicks_stuck(self):
         gone, kept = f"{LABEL}::Shop A::10% back", f"{LABEL}::Shop B::$5 back"
         done = f"{LABEL}::Shop C::$1 back"
-        self.earlier("2026-11-01T08-00-00Z", {"amex": {"attempted_offers": [gone, kept, done]}},
+        self.earlier("2026-11-01T08-00-00Z", {"amex": {"login_submissions": 1, "attempted_offers": [gone, kept, done]}},
                      [{"issuer": "amex", "key": done}])
         page, bank = self.logged_in("amex")
         page.amex_tiles = [("Shop B\n$5 back", True)]
@@ -50,12 +50,21 @@ class AmexReconcileTests(EarlierRuns):
         self.assertIn("last run's unconfirmed Shop A is no longer offered, so it was most likely added", text)
 
     def test_reconciles_only_once_per_run(self):
-        self.earlier("2026-11-01T08-00-00Z", {"amex": {"attempted_offers": [f"{LABEL}::Shop A::10% back"]}})
+        self.earlier("2026-11-01T08-00-00Z", {"amex": {"login_submissions": 1,
+                                                       "attempted_offers": [f"{LABEL}::Shop A::10% back"]}})
         page, bank = self.logged_in("amex")
         bank.activate()
         page.amex_tiles = [("Shop A\n10% back", True)]
         self.bank(page).activate()
         self.assertEqual(self.data()["issuers"]["amex"]["previous_uncertain"][0]["result"], "no longer offered")
+
+    def test_an_ad_hoc_run_that_skipped_amex_does_not_hide_the_last_real_run(self):
+        self.earlier("2026-11-01T08-00-00Z", {"amex": {"login_submissions": 1,
+                                                       "attempted_offers": [f"{LABEL}::Shop A::10% back"]}})
+        self.earlier("2026-11-01T20-00-00Z", {"amex": {"login_submissions": 0, "status": "skipped_request"}})
+        page, bank = self.logged_in("amex")
+        bank.activate()
+        self.assertEqual(self.data()["issuers"]["amex"]["previous_uncertain"][0]["merchant"], "Shop A")
 
     def test_diag_files_are_not_previous_runs(self):
         self.earlier("2026-11-01T08-00-00Z", {"amex": {"attempted_offers": [f"{LABEL}::Shop A::10% back"]}})
@@ -129,12 +138,14 @@ class BofaHoldTests(EarlierRuns):
 class RoundupNoiseTests(EarlierRuns):
     def test_same_bonus_reminder_is_shown_once(self):
         review = {"month": "2026-11", "status": "action_required", "note": "Monthly Spend and Get manual check"}
-        self.earlier("2026-11-01T08-00-00Z", {"chase": {"bonus_review": review}})
+        self.earlier("2026-11-01T08-00-00Z", {"chase": {"login_submissions": 1, "bonus_review": review}})
+        self.earlier("2026-11-01T20-00-00Z", {"chase": {"login_submissions": 0, "status": "skipped_request"}})
         self.journal.issuer("chase", bonus_review=review)
         self.assertNotIn("bonus review", cb.roundup(self.path))
 
     def test_new_bonus_status_is_shown(self):
-        self.earlier("2026-11-01T08-00-00Z", {"chase": {"bonus_review": {"month": "2026-10", "status": "checked"}}})
+        self.earlier("2026-11-01T08-00-00Z", {"chase": {"login_submissions": 1,
+                                                        "bonus_review": {"month": "2026-10", "status": "checked"}}})
         self.journal.issuer("chase", bonus_review={"month": "2026-11", "status": "action_required"})
         self.assertIn("Chase bonus review 2026-11: action_required", cb.roundup(self.path))
 
