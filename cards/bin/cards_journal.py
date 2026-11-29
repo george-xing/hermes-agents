@@ -171,8 +171,16 @@ def _login_wait(data, name):
 INCOMPLETE = "issuer incomplete"
 
 
+def held_known(issuer):
+    """A sign-in deliberately held back (repeated identity verification) that an earlier run already
+    reported: nothing was submitted, and repeating the failure every night only adds noise."""
+    return issuer.get("status") == "held_mfa" and issuer.get("hold_known") and not issuer.get("login_submissions")
+
+
 def _issuer_complete(data, name):
     issuer = data["issuers"].get(name, {})
+    if held_known(issuer):
+        return True
     return (issuer.get("status") == "completed" and issuer.get("sign_out") == "verified"
             and not issuer.get("pending_offer") and not issuer.get("uncertain_offers")
             and all(issuer.get("cards", {}).get(card, {}).get("status") == "completed"
@@ -259,6 +267,17 @@ class Journal:
                 raise ValueError("Login already submitted; record its real outcome instead of skipping")
             issuer.update(status=status, skipped_reason=reason)
             data["failures"].append({"issuer": name, "reason": status, "detail": reason})
+
+    def hold(self, name, hold):
+        """Record a held sign-in. The first night is a failure (George must act); later nights are noted only."""
+        with self.transaction() as data:
+            issuer = data["issuers"].setdefault(name, {"login_submissions": 0, "status": "running"})
+            if issuer.get("login_submissions"):
+                raise ValueError("Login already submitted; record its real outcome instead of holding")
+            issuer.update(status="held_mfa", skipped_reason=hold["reason"], retry_on=hold.get("retry_on"),
+                          resume_file=hold.get("resume_file"), hold_known=bool(hold.get("known")))
+            if not hold.get("known"):
+                data["failures"].append({"issuer": name, "reason": "held_mfa", "detail": hold["reason"]})
 
     def close(self, reason, unstarted_status="skipped_budget"):
         """Finalize an interrupted run: unfinished issuers become skipped (no login) or partial."""

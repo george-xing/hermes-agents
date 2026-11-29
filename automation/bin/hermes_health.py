@@ -68,6 +68,12 @@ def card_issues(journal):
         reasons.append("cards_unresolved_failures")
     for name in sorted(set(journal.get("required_issuers", ("chase", "amex"))) | set(journal.get("issuers", {}))):
         issuer = journal.get("issuers", {}).get(name, {})
+        if issuer.get("status") == "held_mfa" and not issuer.get("login_submissions"):
+            # Deliberately not signed in after repeated identity verification; only the first
+            # night (not hold_known) needs George, and the cards roundup already told him how.
+            if not issuer.get("hold_known"):
+                reasons.append(name + "_held_for_verification")
+            continue
         if issuer.get("status") != "completed":
             reasons.append(name + "_incomplete")
         signout = issuer.get("sign_out")
@@ -125,6 +131,37 @@ def snapshot():
             report.update(wakeAgent=True, scheduler_issue="ticker_stale")
     except (OSError, ValueError):
         report.update(wakeAgent=True, scheduler_issue="ticker_health_unknown")
+    return report
+
+
+REALERT_AFTER = timedelta(days=7)
+ALERTED = STATE / "alerted.json"
+
+
+def quiet_known(report, store=ALERTED, now=None):
+    """Wake maintenance only for an issue it hasn't reported in the last week.
+
+    The 09:00 job used to wake every day for the same cards partial and send a second Telegram
+    message saying what the 03:00 roundup already said (30 days in a row to 2026-11-29). Issues are
+    remembered per job; one that clears and comes back alerts again. A broken checker still wakes."""
+    now = now or datetime.now(timezone.utc)
+    current = {f"{job['id']}:{issue}" for job in report.get("jobs", []) for issue in job.get("issues", [])}
+    if report.get("scheduler_issue"):
+        current.add("scheduler:" + report["scheduler_issue"])
+    try:
+        seen = json.loads(store.read_text())
+        if not isinstance(seen, dict):
+            seen = {}
+    except (OSError, ValueError):
+        seen = {}
+    fresh = sorted(i for i in current if not (i in seen and now - timestamp(seen[i]) < REALERT_AFTER))
+    if report.get("wakeAgent") and current and not fresh:
+        report.update(wakeAgent=False, quieted=sorted(current))
+    remembered = {i: t for i, t in seen.items() if i in current}
+    if report.get("wakeAgent"):
+        remembered.update({i: now.isoformat() for i in current})
+        report["new_issues"] = fresh
+    atomic_json(store, remembered)
     return report
 
 
@@ -244,7 +281,7 @@ def main():
     if args.action == "check":
         # Hermes's wake gate parses the final nonempty line as one JSON object.
         try:
-            report = snapshot()
+            report = quiet_known(snapshot())
         except Exception as error:
             # A broken checker must wake maintenance, not silently suppress it.
             report = {"wakeAgent": True, "checker_error": type(error).__name__}

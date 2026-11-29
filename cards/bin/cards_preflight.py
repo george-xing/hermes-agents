@@ -63,6 +63,21 @@ def close_orphans(runs, now):
     return closed, errors
 
 
+def close_blank_tabs(tabs, fetch):
+    """Close leftover about:blank tabs (9 grew to 14 over 2026-11-13..29). Only exact about:blank
+    pages; bank and other sites stay, and at least one page always stays open so Chrome never quits."""
+    blank = [t for t in tabs if t.get("url") == "about:blank"]
+    keep = 0 if len(blank) < len(tabs) else 1
+    closed = []
+    for tab in blank[keep:]:
+        try:
+            fetch(CDP + "/json/close/" + tab["id"])
+            closed.append(tab["id"])
+        except Exception:
+            pass  # Best effort: a tab we can't close is just left open.
+    return closed
+
+
 def run(runs=RUNS, fetch=_fetch, now=None):
     now = now or datetime.now(timezone.utc)
     out = {"cdp": {"ok": False}}
@@ -70,6 +85,10 @@ def run(runs=RUNS, fetch=_fetch, now=None):
         version = _get("/json/version", fetch)
         tabs = [t for t in _get("/json/list", fetch) if t.get("type") == "page"]
         out["cdp"] = {"ok": True, "port": 19223, "browser": version.get("Browser", "")}
+        closed = close_blank_tabs(tabs, fetch)
+        if closed:
+            out["closed_blank_tabs"] = len(closed)
+            tabs = [t for t in tabs if t["id"] not in closed]
     except Exception as exc:
         out["cdp"]["error"] = type(exc).__name__
         tabs = []

@@ -40,7 +40,7 @@ def main():
     wrapper.write_text("#!/bin/bash\nset -euo pipefail\nexec " + shlex.quote(str(interpreter)) + " " + shlex.quote(str(helper)) + " check\n")
     wrapper.chmod(0o700)
     settings = dict(name="Daily Hermes maintenance", schedule=args.schedule,
-                    prompt="Check all enabled Hermes jobs. Follow hermes-maintenance to diagnose failures, repair the local source, test and rerun supported workflows until healthy or a documented stopping condition. Return only verified outcomes or required user action.",
+                    prompt="Check all enabled Hermes jobs. Follow hermes-maintenance to diagnose new failures, propose any source fix as a diff (never edit ~/dotfiles), make runtime repairs, test and rerun supported workflows until healthy or a documented stopping condition. Return only verified outcomes or required user action.",
                     skills=["hermes-maintenance"], script=wrapper.name,
                     deliver=deliver, enabled_toolsets=["terminal", "file", "skills", "browser"],
                     workdir=str(REPO))

@@ -103,11 +103,12 @@ Login item (Chase item must allow `https://secure.chase.com`, Amex
 | `deals_ready`, `deals_empty` (BofA) | Read the observed offer detail links and classify per additional-cards.md; hub tiles omit terms. `sections_loading` non-empty means do not set `offers_done`. |
 | `deals_not_loaded` (BofA) | Recorded with the sections still loading. Issuer done; sign out (it returns to BofA first). |
 | `mfa`, `rejected`, `captcha`, `blocked_fields_hidden` | Issuer done; it is recorded. Next issuer. |
+| `held` (BofA `prepare_login`) | Identity verification blocked the last 2 sign-ins, so none is tried tonight (it retries after 7 days, or once George clears it and `hermes-runs/bofa-resume` is touched). Nothing to sign out of. Next issuer. Never work around it. |
 | `skipped_budget` | Issuer and every later one are skipped. Go to roundup. |
 | `refused` | A rule held; read `reason`. Fix the cause or move on; never work around it. |
 | `deadline` | Call `activate()` again in a new `browser_exec` (`timeout_s=420`). |
 | `exhausted` | Offers done. Sign out. |
-| `cap`, `unverified`, `click_not_confirmed`, `card_not_found`, `card_mismatch`, `no_counter`, `unparsed_tile`, `hub_not_loaded` | Stop activating this issuer; sign out. It is recorded as partial. |
+| `cap`, `unverified` (Amex: two unconfirmed clicks in a row; a single one is skipped and recorded, and the next run checks it read-only), `click_not_confirmed`, `card_not_found`, `card_mismatch`, `no_counter`, `unparsed_tile`, `hub_not_loaded` | Stop activating this issuer; sign out. It is recorded as partial. |
 | `needs_judgment` | Read `reason` and `page`; see [issuer-notes.md](references/issuer-notes.md). |
 | `verified` (sign-out) | Issuer finished. |
 | `unverified` (sign-out) | It already polled 40 s and recorded a partial outcome. Report it; do not click again. |

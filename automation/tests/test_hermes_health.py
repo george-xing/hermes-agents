@@ -152,3 +152,51 @@ class HealthTests(unittest.TestCase):
             self.assertEqual(before, health.source_fingerprint("agentmail"))
             (Path(repo) / "agentmail/bin/agentmail_reconcile.py").write_text("fixed")
             self.assertNotEqual(before, health.source_fingerprint("agentmail"))
+
+
+class QuietKnownTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = Path(self.tmp.name) / "alerted.json"
+
+    def report(self, *issues):
+        return {"jobs": [{"id": "cards", "issues": list(issues)}], "wakeAgent": bool(issues)}
+
+    def test_same_issues_wake_once_then_stay_quiet_for_a_week(self):
+        first = health.quiet_known(self.report("cards_partial", "amex_uncertain_click"), self.store, NOW)
+        self.assertTrue(first["wakeAgent"])
+        self.assertEqual(first["new_issues"], ["cards:amex_uncertain_click", "cards:cards_partial"])
+        later = NOW + health.timedelta(days=1)
+        second = health.quiet_known(self.report("cards_partial", "amex_uncertain_click"), self.store, later)
+        self.assertFalse(second["wakeAgent"])
+        self.assertEqual(len(second["quieted"]), 2)
+        week = NOW + health.timedelta(days=7, minutes=1)
+        self.assertTrue(health.quiet_known(self.report("cards_partial"), self.store, week)["wakeAgent"])
+
+    def test_a_new_issue_wakes_and_a_cleared_one_alerts_again_when_it_returns(self):
+        health.quiet_known(self.report("cards_partial"), self.store, NOW)
+        day = health.timedelta(days=1)
+        self.assertTrue(health.quiet_known(self.report("cards_partial", "bofa_incomplete"), self.store, NOW + day)["wakeAgent"])
+        health.quiet_known(self.report(), self.store, NOW + 2 * day)
+        self.assertTrue(health.quiet_known(self.report("cards_partial"), self.store, NOW + 3 * day)["wakeAgent"])
+
+    def test_unreadable_store_fails_open(self):
+        self.store.write_text("not json")
+        self.assertTrue(health.quiet_known(self.report("cards_partial"), self.store, NOW)["wakeAgent"])
+
+    def test_scheduler_issue_counts(self):
+        report = {"jobs": [], "wakeAgent": True, "scheduler_issue": "ticker_stale"}
+        self.assertTrue(health.quiet_known(report, self.store, NOW)["wakeAgent"])
+        report = {"jobs": [], "wakeAgent": True, "scheduler_issue": "ticker_stale"}
+        self.assertFalse(health.quiet_known(report, self.store, NOW)["wakeAgent"])
+
+
+class HeldIssuerTests(unittest.TestCase):
+    def test_known_bofa_hold_is_not_an_issue_but_the_first_night_is(self):
+        data = completed()
+        data["required_issuers"] = ["chase", "amex", "bofa"]
+        data["issuers"]["bofa"] = {"status": "held_mfa", "login_submissions": 0, "hold_known": True}
+        self.assertEqual(health.card_issues(data), [])
+        data["issuers"]["bofa"]["hold_known"] = False
+        self.assertEqual(health.card_issues(data), ["bofa_held_for_verification"])
