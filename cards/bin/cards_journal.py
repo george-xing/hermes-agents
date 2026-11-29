@@ -359,7 +359,7 @@ class Journal:
         return json.loads(self.path.read_text())
 
     def card(self, name, scope, **fields):
-        """Merge one card scope (e.g. Chase "existing"/"amazon") into the issuer's coverage map."""
+        """Merge one card (Chase: keyed by its masked label) into the issuer's coverage map."""
         with self.transaction() as data:
             issuer = data["issuers"].setdefault(name, {"login_submissions": 0, "status": "running"})
             issuer.setdefault("cards", {}).setdefault(scope, {}).update(fields)

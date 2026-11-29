@@ -1,7 +1,7 @@
 # BofA Alaska/Atmos offers and monthly bonus review
 
-Added at the user's request on 2026-10-30. Chase card selection (existing card
-plus Amazon/Prime Visa) is handled by `Bank("chase").activate()`; this file
+Added at the user's request on 2026-10-30. Chase card selection (every card in
+the card switcher) is handled by `Bank("chase").activate()`; this file
 covers the two parts that stay agentic.
 
 ## BofA: Alaska / Atmos Rewards

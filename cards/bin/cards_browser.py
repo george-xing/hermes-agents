@@ -971,20 +971,6 @@ class Bank:
                 return False
             self.sleep(1)
 
-    def _chase_labels(self):
-        """Masked labels for the existing card (baseline from earlier runs) and Amazon/Prime Visa."""
-        labels = {scope: info.get("card_id") for scope, info in self._state().get("cards", {}).items()}
-        if not labels.get("existing"):
-            for path in sorted(self.journal.path.parent.glob("*.json"), reverse=True):
-                try:
-                    cards = json.loads(path.read_text()).get("issuers", {}).get("chase", {}).get("cards", {})
-                except (OSError, ValueError):
-                    continue
-                if cards.get("existing", {}).get("card_id"):
-                    labels["existing"] = cards["existing"]["card_id"]
-                    break
-        return labels
-
     def _selected(self):
         return " ".join((self._js("document.querySelector(%s)?.innerText || ''"
                                   % json.dumps(self.cfg["card_switcher"])) or "").split())
@@ -1011,60 +997,60 @@ class Bank:
             return None
         return self._hub()
 
-    def _amazon_label(self):
+    def _chase_cards(self):
+        """Every card in Chase's card switcher, as masked labels. Read once per run and kept in the journal
+        (George asked on 2026-11-29 for all his Chase cards, not only Sapphire Reserve and Prime Visa)."""
+        known = self._state().get("required_cards")
+        if known:
+            return list(known)
         switcher = self.cfg["card_switcher"]
         self._js("document.querySelector(%s)?.click()" % json.dumps(switcher))
         self.sleep(1)
         options = self._js("[...document.querySelectorAll(%s)].map((e) => e.innerText.trim())"
                            % json.dumps(self.cfg["card_option"])) or []
         self._js("document.querySelector(%s)?.click()" % json.dumps(switcher))  # Close the list again.
-        matches = [" ".join(o.split()) for o in options if re.search(r"amazon|prime visa", o, re.I)]
-        return matches[0] if len(matches) == 1 else None
+        labels = []
+        for option in options:
+            label = mask(" ".join(option.split()))
+            if label and label not in labels:
+                labels.append(label)
+        if not labels:  # One card: Chase may show no list at all.
+            current = mask(self._selected())
+            labels = [current] if current else []
+        if labels:
+            self.journal.issuer("chase", required_cards=labels)
+        return labels
 
     def _activate_chase(self, card, deadline):
-        self.journal.issuer("chase", required_cards=["existing", "amazon"])
+        labels = self._chase_cards()
+        if not labels:
+            self.journal.fail("chase", "no card found in the card switcher")
+            return {"status": "card_not_found", "stop": "card_not_found", "activated": 0}
         coverage = self._state().get("cards", {})
-        scopes = [card] if card else [s for s in ("existing", "amazon")
-                                      if coverage.get(s, {}).get("status") != "completed"]
-        labels = self._chase_labels()
+        scopes = [card] if card else [l for l in labels if coverage.get(l, {}).get("status") != "completed"]
         total, last = 0, {"status": "exhausted", "stop": "exhausted"}
-        for scope in scopes:
-            if scope not in ("existing", "amazon"):
-                raise ValueError("card must be 'existing' or 'amazon'")
-            label = labels.get(scope)
-            if scope == "existing" and not label:
-                # First run only: the card Chase shows by default becomes the baseline.
-                current = self._selected()
-                label = current if current and not re.search(r"amazon|prime visa", current, re.I) else None
-            if scope == "amazon" and not label:
-                label = self._amazon_label()
-            if not label:
-                self.journal.card("chase", scope, status="blocked", reason="card not found or ambiguous")
-                last = {"status": "card_not_found", "stop": "card_not_found", "card": scope}
-                break
-            label = mask(label)
-            if scope == "amazon" and label == labels.get("existing"):
-                self.journal.card("chase", "amazon", status="completed", card_id=label, note="same card as existing")
-                continue
+        for label in scopes:
+            if label not in labels:
+                raise ValueError(f"card must be one of {labels}")
             hub = self._select_card(label)
             if not hub:
-                self.journal.card("chase", scope, status="blocked", card_id=label, reason="card could not be selected")
+                self.journal.card("chase", label, status="blocked", card_id=label, reason="card could not be selected")
                 last = {"status": "card_mismatch", "stop": "card_mismatch", "card": label}
                 break
-            self.journal.card("chase", scope, status="running", card_id=label)
+            self.journal.card("chase", label, status="running", card_id=label)
             count, stop = self._chase_loop(label, hub, deadline)
             total += count
             verified = self._verified_keys()
             mine = sum(1 for k in verified if k.startswith(f"chase::{label}::"))
             uncertain = sum(1 for k in self._attempted() if k.startswith(f"chase::{label}::") and k not in verified)
             covered = stop == "exhausted" and not uncertain
-            self.journal.card("chase", scope, status="completed" if covered else "partial",
+            self.journal.card("chase", label, status="completed" if covered else "partial",
                               activations=mine, scan=stop, uncertain=uncertain)
             last = {"status": stop, "stop": stop, "card": label, "uncertain": uncertain}
             if stop != "exhausted":
                 break
         coverage = self._state().get("cards", {})
-        if all(coverage.get(s, {}).get("status") == "completed" for s in ("existing", "amazon")):
+        if all(coverage.get(l, {}).get("status") == "completed" for l in labels):
             self.journal.issuer("chase", offers_done=True)
         return {**last, "activated": total}
 
