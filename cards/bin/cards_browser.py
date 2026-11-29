@@ -187,6 +187,24 @@ def previous_journal(path):
     return next(earlier_journals(path), None)
 
 
+def previous_run_of(path, issuer):
+    """The latest earlier journal in which ``issuer`` actually signed in. Ad hoc runs that skipped it
+    (status skipped_request, held, budget) must not hide the last real run's unconfirmed clicks or
+    already-shown reminders."""
+    return next((data for data in earlier_journals(path)
+                 if data["issuers"].get(issuer, {}).get("login_submissions")), None)
+
+
+def previous_issuers(path):
+    """Per issuer, its state from the last run that signed in to it (for roundup de-duplication)."""
+    issuers = {}
+    for name in ("chase", "amex", "bofa"):
+        data = previous_run_of(path, name)
+        if data:
+            issuers[name] = data["issuers"][name]
+    return {"issuers": issuers}
+
+
 def mfa_hold(path, now=None, issuer="bofa"):
     """Whether to skip ``issuer``'s sign-in tonight because identity verification blocked the last
     MFA_HOLD_AFTER attempts. Runs that never tried this issuer (ad hoc, skipped, held) are passed over.
@@ -928,7 +946,7 @@ class Bank:
         """Read-only: did last run's unconfirmed clicks stick? An offer no longer offered was added
         (or expired); one still listed was not, and this run may click it once like any other."""
         previous = []
-        prior = previous_journal(self.journal.path)
+        prior = previous_run_of(self.journal.path, "amex")
         if prior:
             amex = prior.get("issuers", {}).get("amex", {})
             verified = {a.get("key") for a in prior.get("activations", []) if a.get("issuer") == "amex"}
@@ -1384,7 +1402,7 @@ def roundup(journal_path, reason="run ended at roundup"):
     if data["status"] == "running":
         journal.close(reason)
         data = journal.read()
-    return render(data, previous=previous_journal(journal.path))
+    return render(data, previous=previous_issuers(journal.path))
 
 
 # Follow-on failures that say nothing about why an issuer's offers were never reached.
