@@ -37,10 +37,10 @@ def main():
     wrapper = scripts / "automation_health.sh"
     interpreter = HERMES / "hermes-agent/venv/bin/python"
     helper = REPO / "automation/bin/hermes_health.py"
-    wrapper.write_text("#!/bin/bash\nset -euo pipefail\nexec " + shlex.quote(str(interpreter)) + " " + shlex.quote(str(helper)) + " check\n")
+    wrapper.write_text("#!/bin/bash\nset -euo pipefail\nexec " + shlex.quote(str(interpreter)) + " " + shlex.quote(str(helper)) + " check --record\n")
     wrapper.chmod(0o700)
     settings = dict(name="Daily Hermes maintenance", schedule=args.schedule,
-                    prompt="Check all enabled Hermes jobs. Follow hermes-maintenance to diagnose new failures, propose any source fix as a diff (never edit ~/dotfiles), make runtime repairs, test and rerun supported workflows until healthy or a documented stopping condition. Return only verified outcomes or required user action.",
+                    prompt="Check all enabled Hermes jobs. Follow hermes-maintenance to diagnose new failures, propose any source fix as a diff (never edit ~/dotfiles), make runtime repairs, test and rerun supported workflows until healthy or a documented stopping condition. Finish with the skill's brief command and return its output verbatim.",
                     skills=["hermes-maintenance"], script=wrapper.name,
                     deliver=deliver, enabled_toolsets=["terminal", "file", "skills", "browser"],
                     workdir=str(REPO))

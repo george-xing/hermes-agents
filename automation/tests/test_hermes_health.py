@@ -200,3 +200,128 @@ class HeldIssuerTests(unittest.TestCase):
         self.assertEqual(health.card_issues(data), [])
         data["issuers"]["bofa"]["hold_known"] = False
         self.assertEqual(health.card_issues(data), ["bofa_held_for_verification"])
+
+
+def night(day, **issuers):
+    """A cards journal for 2026-11-<day> with the given issuer statuses (default completed)."""
+    base = {name: {"status": "completed", "sign_out": "verified"} for name in ("chase", "amex", "bofa")}
+    base.update(issuers)
+    status = "completed" if all(v.get("status") == "completed" and not v.get("pending_offer")
+                                for v in base.values()) else "partial"
+    return {"status": status, "started_at": f"2026-11-{day:02d}T08:00:42Z",
+            "required_issuers": ["chase", "amex", "bofa"], "issuers": base}
+
+
+MFA = {"status": "blocked_mfa", "sign_out": "unverified"}
+CLICK = {"status": "partial", "sign_out": "verified", "pending_offer": "Card::Embark - Dog DNA::Spend $114"}
+
+
+class StreakTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+
+    def write(self, name, journal):
+        (self.dir / name).write_text(json.dumps(journal))
+
+    def test_counts_nights_back_until_the_issue_was_absent(self):
+        self.write("a.json", night(26, bofa={"status": "partial", "sign_out": "verified"}))
+        for day in (27, 28, 29):
+            self.write(f"{day}.json", night(day, bofa=MFA))
+        streaks = health.issue_streaks(self.dir)
+        self.assertEqual(streaks["bofa=blocked_mfa"], {"nights": 3, "since": "2026-11-27"})
+        self.assertEqual(streaks["bofa_incomplete"]["nights"], 4)  # the reason changed, the symptom didn't
+
+    def test_newest_run_of_a_night_wins_and_a_missing_night_ends_the_streak(self):
+        self.write("25.json", night(25, amex=CLICK))
+        self.write("27.json", night(27, amex=CLICK))
+        early = night(28)
+        early["started_at"] = "2026-11-28T01:00:00Z"
+        self.write("28-manual.json", early)
+        self.write("28.json", night(28, amex=CLICK))
+        self.assertEqual(health.issue_streaks(self.dir)["amex_uncertain_click"]["nights"], 2)
+
+    def test_healthy_latest_run_has_no_streaks(self):
+        self.write("28.json", night(28, bofa=MFA))
+        self.write("29.json", night(29))
+        self.assertEqual(health.issue_streaks(self.dir), {})
+
+
+class PersistentAndRecordTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = Path(self.tmp.name) / "alerted.json"
+
+    def report(self, persistent=()):
+        return {"jobs": [{"id": "cards", "issues": ["amex_uncertain_click"]}], "wakeAgent": True,
+                "persistent": list(persistent)}
+
+    def test_third_night_wakes_once_more_then_stays_quiet(self):
+        day = health.timedelta(days=1)
+        self.assertTrue(health.quiet_known(self.report(), self.store, NOW)["wakeAgent"])
+        self.assertFalse(health.quiet_known(self.report(), self.store, NOW + day)["wakeAgent"])
+        third = health.quiet_known(self.report(["cards:amex_uncertain_click"]), self.store, NOW + 2 * day)
+        self.assertTrue(third["wakeAgent"])
+        self.assertEqual(third["new_issues"], ["cards:amex_uncertain_click@persistent"])
+        self.assertFalse(health.quiet_known(self.report(["cards:amex_uncertain_click"]), self.store, NOW + 3 * day)["wakeAgent"])
+
+    def test_manual_check_does_not_mark_issues_reported(self):
+        health.quiet_known(self.report(), self.store, NOW, record=False)
+        self.assertFalse(self.store.exists())
+        self.assertTrue(health.quiet_known(self.report(), self.store, NOW)["wakeAgent"])
+
+
+class BriefTests(unittest.TestCase):
+    WHEN = datetime(2026, 11, 29, 14, tzinfo=timezone.utc)
+
+    def report(self, cards_issues, **extra):
+        return {"jobs": [
+            {"id": "a", "role": "agentmail", "issues": []},
+            {"id": "t", "role": "twitter", "issues": []},
+            {"id": "c", "role": "cards", "issues": cards_issues}], **extra}
+
+    def test_groups_by_who_has_to_act_with_streaks(self):
+        journal = night(29, bofa=MFA, amex=CLICK)
+        journal["failures"] = [{"issuer": "amex", "reason": "offers not finished before sign-out"},
+                               {"issuer": "bofa", "reason": "mfa", "status": "blocked_mfa"}]
+        issues = health.card_issues(journal)
+        streaks = {"bofa=blocked_mfa": {"nights": 12, "since": "2026-11-18"}}
+        text = health.render_brief(self.report(issues, streaks=streaks), journal, now=self.WHEN)
+        self.assertTrue(text.startswith("🔧 **Hermes maintenance, Sun Nov 29**: 1 needs you, 1 still failing"))
+        needs, failing = text.split("**Needs you**")[1].split("**Still failing")
+        self.assertIn("BofA stopped at identity verification (12 nights in a row, since Nov 18). Log in once", needs)
+        self.assertIn("Amex: offers not finished before sign-out, click on Embark not confirmed (first night).", failing)
+        self.assertIn("Tonight's run checks whether it was added", failing)
+        self.assertTrue(text.endswith("✅ Healthy: AgentMail, Twitter digest"))
+        for jargon in ("journal", "replay", "reconcil", "CRON_FAILURE", "validation"):
+            self.assertNotIn(jargon, text)
+
+    def test_agent_notes_fill_fixed_and_proposed(self):
+        notes = {"fixed": ["AgentMail: reinstalled its SDK; the rerun passed."],
+                 "proposed": ["Amex clicks marked unconfirmed while the counter lags: automation/state/proposed.diff"]}
+        text = health.render_brief(self.report([]), None, notes, now=self.WHEN)
+        self.assertIn("1 fixed, 1 fix to review", text.splitlines()[0])
+        self.assertIn("**Fixed**\n• AgentMail: reinstalled its SDK", text)
+        self.assertIn("**Fix proposed, not applied**\n• Amex clicks", text)
+        self.assertNotIn("Needs you", text)
+
+    def test_nothing_to_say_is_silent(self):
+        self.assertEqual(health.render_brief(self.report([]), None, {}, now=self.WHEN), "[SILENT]")
+
+    def test_other_jobs_show_the_error_and_run_count(self):
+        report = self.report([])
+        report["jobs"][0].update(issues=["scheduler_failed", "execution_failed"], failure_streak=2,
+                                 error_tail=health.error_tail("Traceback...\nhttpx.ConnectError: [Errno 8] nodename"))
+        text = health.render_brief(report, None, now=self.WHEN)
+        self.assertIn("• AgentMail: last run failed (2 runs in a row). Error: httpx.ConnectError: [Errno 8] nodename", text)
+        self.assertIn("✅ Healthy: Twitter digest", text)
+
+    def test_known_bofa_hold_is_not_repeated(self):
+        journal = night(29, bofa={"status": "held_mfa", "login_submissions": 0, "hold_known": True})
+        journal["status"] = "completed"  # cards_journal counts a known hold as done for the night
+        self.assertEqual(health.render_brief(self.report(health.card_issues(journal)), journal, now=self.WHEN), "[SILENT]")
+        journal["issuers"]["bofa"]["hold_known"] = False
+        text = health.render_brief(self.report(health.card_issues(journal)), journal, now=self.WHEN)
+        self.assertIn("BofA sign-ins paused after repeated identity checks (first night). Log in once by hand", text)
