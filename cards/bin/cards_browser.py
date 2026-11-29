@@ -14,7 +14,7 @@ Passwords are only ever filled by native ``browser_vault_fill`` between
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import random
@@ -87,6 +87,12 @@ BANKS = {
 }
 
 MAX_CLICKS = 500
+MAX_AMEX_MISSES = 2  # Unconfirmed Amex clicks in a row before the loop stops.
+# BofA identity verification: after this many nightly runs in a row end at it, stop signing in until
+# George clears it (touching hermes-runs/bofa-resume) or MFA_RETRY_DAYS pass. Twelve straight blocked password
+# sign-ins (2026-11-18..29) risk the account being locked.
+MFA_HOLD_AFTER = 2
+MFA_RETRY_DAYS = 7
 LOGIN_POLL_SECONDS = 45
 VERIFY_SECONDS = 15
 SIGN_OUT_SECONDS = 40
@@ -161,6 +167,61 @@ def _bare_url(url):
 
 def _js_args(*values):
     return ", ".join(json.dumps(v) for v in values)
+
+
+def earlier_journals(path):
+    """Run journals before ``path``, newest first (BofA's -deals-diag files and unreadable ones skipped)."""
+    path = Path(path)
+    for other in sorted(path.parent.glob("*.json"), reverse=True):
+        if other.name >= path.name or other.name.endswith("-deals-diag.json"):
+            continue
+        try:
+            data = json.loads(other.read_text())
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict) and isinstance(data.get("issuers"), dict):
+            yield data
+
+
+def previous_journal(path):
+    return next(earlier_journals(path), None)
+
+
+def mfa_hold(path, now=None, issuer="bofa"):
+    """Whether to skip ``issuer``'s sign-in tonight because identity verification blocked the last
+    MFA_HOLD_AFTER attempts. Runs that never tried this issuer (ad hoc, skipped, held) are passed over.
+    Returns None, or {"reason", "retry_on", "known"} where known means an earlier run already reported it."""
+    now = now or datetime.now(timezone.utc)
+    blocked, last_attempt, known = 0, None, None
+    for data in earlier_journals(path):
+        state = data["issuers"].get(issuer, {})
+        if known is None and state.get("status") in ("held_mfa", "blocked_mfa"):
+            known = state.get("status") == "held_mfa"
+        if state.get("status") == "held_mfa" or not state.get("login_submissions"):
+            continue
+        if state.get("status") != "blocked_mfa":
+            break
+        blocked += 1
+        if last_attempt is None:
+            try:
+                last_attempt = datetime.fromisoformat(state["submission_recorded_at"])
+            except (KeyError, TypeError, ValueError):
+                last_attempt = now
+        if blocked >= MFA_HOLD_AFTER:
+            break
+    if blocked < MFA_HOLD_AFTER or last_attempt is None:
+        return None
+    resume = Path(path).parent / f"{issuer}-resume"
+    try:
+        if datetime.fromtimestamp(resume.stat().st_mtime, timezone.utc) > last_attempt:
+            return None
+    except OSError:
+        pass
+    retry_on = last_attempt + timedelta(days=MFA_RETRY_DAYS)
+    if now >= retry_on:
+        return None
+    return {"reason": f"identity verification blocked the last {blocked} sign-ins", "known": bool(known),
+            "retry_on": retry_on.astimezone(timezone.utc).date().isoformat(), "resume_file": str(resume)}
 
 
 # Read-only page summary for needs_judgment: metadata only, never input values.
@@ -464,7 +525,32 @@ AMEX_CLICK_JS = """((marker) => {
 
 AMEX_VERIFY_JS = """((marker) => {
   const counter = (document.body?.innerText || '').match(/Added to Card \\((\\d+)\\)/);
-  return {added: counter ? Number(counter[1]) : null};
+  const b = document.querySelector('[data-cards-target="' + marker + '"]');
+  const dialog = [...document.querySelectorAll('[role=dialog], [role=alertdialog], [aria-modal=true]')]
+    .filter((d) => d.getClientRects().length > 0).map((d) => (d.innerText || '').trim()).join(' | ');
+  return {added: counter ? Number(counter[1]) : null,
+          button: b ? {text: (b.innerText || '').trim().slice(0, 40), aria: (b.getAttribute('aria-label') || '').slice(0, 80),
+                       disabled: !!b.disabled || b.getAttribute('aria-disabled') === 'true'} : null,
+          dialog: dialog.slice(0, 200)};
+})(%s)"""
+
+# Every offer that still has an add button, read the same way as AMEX_NEXT_JS. The counter only
+# proves the page is still the offers page; an offer that has left this list was added (2026-11-29:
+# on 17 of 17 nights the counter never moved after the last click, yet that offer never came back).
+AMEX_LIST_JS = """((button) => {
+  const text = (btn) => {
+    let p = btn;
+    for (let i = 0; i < 6 && p; i++) {
+      const cls = (p.className && p.className.toString) ? p.className.toString() : '';
+      if (cls.includes('border')) break;
+      p = p.parentElement;
+    }
+    return (p?.innerText || '').trim();
+  };
+  const body = document.body?.innerText || '';
+  const counter = body.match(/Added to Card \\((\\d+)\\)/);
+  return {added: counter ? Number(counter[1]) : null, loading: /^\\s*Loading/m.test(body),
+          tiles: [...document.querySelectorAll(button)].map(text)};
 })(%s)"""
 
 CHASE_HUB_JS = """((tile, success, switcher, skip) => {
@@ -526,7 +612,7 @@ class Bank:
     def _judgment(self, method, reason):
         try:
             page = self._js(SUMMARY_JS)
-            page = json.loads(mask(json.dumps(page)))
+            page = json.loads(mask(json.dumps(page, ensure_ascii=False)))
         except Exception as exc:  # A failed summary must not hide the reason.
             page = {"error": type(exc).__name__}
         return self._done(method, {"status": "needs_judgment", "reason": reason, "page": page})
@@ -592,6 +678,13 @@ class Bank:
         state = self._state()
         if state.get("login_submissions"):
             return self._done("prepare_login", {"status": "already_submitted"})
+        if state.get("status") == "held_mfa":
+            return self._done("prepare_login", {"status": "held", "reason": state.get("skipped_reason", "")})
+        hold = mfa_hold(self.journal.path, issuer=self.issuer) if self.issuer == "bofa" else None
+        if hold:
+            self.journal.hold(self.issuer, hold)
+            return self._done("prepare_login", {"status": "held", "reason": hold["reason"],
+                                                "retry_on": hold["retry_on"]})
         if self.turn is not None and not self.journal.budget_allows(self.issuer, self.turn):
             return self._done("prepare_login", {"status": "skipped_budget"})
         target = self._attached()
@@ -743,7 +836,9 @@ class Bank:
         if not label:
             return {"status": "needs_judgment", "reason": "selected Amex card label not found", "activated": 0}
         self.journal.issuer("amex", card_id=label)
-        activated, skipped, stop = 0, [], None
+        if "previous_uncertain" not in self._state():
+            self._reconcile_previous_amex(label)
+        activated, skipped, stop, misses = 0, [], None, 0
         while stop is None:
             stop = self._pause_ok(deadline)
             if stop:
@@ -770,15 +865,81 @@ class Bank:
                 stop = "click_not_confirmed"
                 break
             self.sleep(self.rand(3, 6))
-            if not self._poll(lambda: (self._js(AMEX_VERIFY_JS % _js_args(nxt["marker"]))["added"] or 0) > nxt["added"]):
-                stop = "unverified"
-                break
-            self.journal.record("amex", key, merchant=offer["merchant"], deal=offer["deal"], card_id=label)
+            proof = self._amex_proof(nxt, label, key)
+            if not proof:
+                # Leave it uncertain (never clicked again this run) and try the next offer. Two in a
+                # row means something on the page is wrong, not one offer: stop there.
+                skipped.append(key)
+                misses += 1
+                if misses >= MAX_AMEX_MISSES:
+                    stop = "unverified"
+                    break
+                continue
+            misses = 0
+            self.journal.record("amex", key, merchant=offer["merchant"], deal=offer["deal"], card_id=label,
+                                proof=proof)
             activated += 1
         if stop == "exhausted" and not skipped:
             self.journal.issuer("amex", offers_done=True)
         return {"status": stop, "stop": stop, "activated": activated, "card": label,
                 "uncertain": len([k for k in skipped if k not in self._verified_keys()])}
+
+    def _amex_listed(self, label):
+        """Keys of every offer that still shows an add button, or None when that can't be read."""
+        listing = self._js(AMEX_LIST_JS % _js_args(self.cfg["add_button"]))
+        if not listing or listing.get("added") is None or listing.get("loading"):
+            return None
+        keys = set()
+        for text in listing.get("tiles", []):
+            try:
+                offer = cards_journal.parse_amex_offer(text)
+            except ValueError:
+                return None  # A tile we can't read could be the one we clicked.
+            keys.add(f"{label}::{offer['merchant']}::{offer['deal']}")
+        return keys
+
+    def _amex_proof(self, nxt, label, key):
+        """Poll read-only after one click: the counter going up, or the offer leaving the add list
+        on two reads in a row. Records what the page showed when neither happens."""
+        seen, absent = {}, [0]
+
+        def check():
+            probe = self._js(AMEX_VERIFY_JS % _js_args(nxt["marker"]))
+            seen.update(probe)
+            if (probe.get("added") or 0) > nxt["added"]:
+                seen["proof"] = "counter"
+                return True
+            listed = self._amex_listed(label)
+            absent[0] = absent[0] + 1 if listed is not None and key not in listed else 0
+            if absent[0] >= 2:
+                seen["proof"] = "left add list"
+                return True
+            return False
+
+        if self._poll(check):
+            return seen["proof"]
+        detail = {"key": key, "counter": seen.get("added"), "button": seen.get("button"),
+                  "dialog": mask(seen.get("dialog") or "")[:200]}
+        with self.journal.transaction() as data:
+            data["issuers"]["amex"].setdefault("unverified_clicks", []).append(json.loads(mask(json.dumps(detail, ensure_ascii=False))))
+        return None
+
+    def _reconcile_previous_amex(self, label):
+        """Read-only: did last run's unconfirmed clicks stick? An offer no longer offered was added
+        (or expired); one still listed was not, and this run may click it once like any other."""
+        previous = []
+        prior = previous_journal(self.journal.path)
+        if prior:
+            amex = prior.get("issuers", {}).get("amex", {})
+            verified = {a.get("key") for a in prior.get("activations", []) if a.get("issuer") == "amex"}
+            previous = [k for k in amex.get("attempted_offers", []) if k not in verified and k.startswith(label + "::")]
+        listed = self._amex_listed(label) if previous else None
+        results = []
+        for key in previous:
+            _, merchant, deal = key.split("::", 2)
+            result = "unknown" if listed is None else ("still offered" if key in listed else "no longer offered")
+            results.append({"merchant": merchant, "deal": deal, "result": result})
+        self.journal.issuer("amex", previous_uncertain=results)
 
     def _poll(self, check, seconds=VERIFY_SECONDS):
         end = self.clock() + seconds
@@ -1223,7 +1384,7 @@ def roundup(journal_path, reason="run ended at roundup"):
     if data["status"] == "running":
         journal.close(reason)
         data = journal.read()
-    return render(data)
+    return render(data, previous=previous_journal(journal.path))
 
 
 # Follow-on failures that say nothing about why an issuer's offers were never reached.
@@ -1242,8 +1403,9 @@ def _blocker(data, name, issuer):
     return reason if len(reason) <= 80 else reason[:79] + "…"
 
 
-def render(data, limit=LIMIT):
+def render(data, limit=LIMIT, previous=None):
     status = data["status"]
+    previous = previous or {"issuers": {}}
     try:
         from zoneinfo import ZoneInfo
         day = datetime.fromisoformat(data["started_at"]).astimezone(ZoneInfo("America/New_York")).date()
@@ -1262,17 +1424,26 @@ def render(data, limit=LIMIT):
         total += len(mine)
         state = issuer.get("status", "missing")
         reached = mine or issuer.get("offers_page_verified") or issuer.get("offers_done")
-        if issuer.get("login_submissions") and not reached and state != "completed":
+        if state == "held_mfa":
+            summary = f"{bank}: paused, no sign-in tried ({issuer.get('skipped_reason', 'identity verification')})"
+        elif issuer.get("login_submissions") and not reached and state != "completed":
             summary = f"{bank}: offers not reached ({_blocker(data, name, issuer)})"
         elif name == "chase" and issuer.get("cards"):
             summary = f"{bank}: {len(mine)} activated"
         else:
             card = f" {issuer['card_id']}" if issuer.get("card_id") else ""
             summary = f"{bank}{card}: {len(mine)} activated" + (" (nothing new)" if not mine and state == "completed" else "")
-        if state != "completed":
+        if state not in ("completed", "held_mfa"):
             summary += f" [{state}]"
         summary_index = len(notes)
         notes.append(summary)
+        if state == "held_mfa" and not issuer.get("hold_known"):
+            notes.append(f"{bank} sign-ins are paused so the bank doesn't lock the account. To resume: log in once "
+                         "by hand in the cards Chrome on the mini, pass the verification and tick 'remember this "
+                         f"device', then touch {Path(issuer.get('resume_file') or 'bofa-resume').name} in the runs "
+                         f"folder (or ask Hermes to). Otherwise it tries once more on {issuer.get('retry_on', '?')}.")
+        elif state == "held_mfa":
+            notes.append(f"{bank} still paused; next try {issuer.get('retry_on', '?')} unless resumed sooner.")
         if state == "blocked_mfa":
             mfa = issuer.get("mfa", {})
             notes.append(f"{bank} needs a one-time verification; see thread. "
@@ -1299,17 +1470,26 @@ def render(data, limit=LIMIT):
             notes.append(f"{bank}: dismissed pop-up \"{seen.get('title', '?')}\" with \"{seen.get('label', '?')}\".")
         if issuer.get("login_submissions") and issuer.get("sign_out") != "verified":
             notes.append(f"{bank} sign-out not verified.")
+        for prior in issuer.get("previous_uncertain", []):
+            meaning = {"no longer offered": "so it was most likely added",
+                       "still offered": "so it was not added"}.get(prior.get("result"), "")
+            notes.append(f"{bank}: last run's unconfirmed {prior.get('merchant', '?')} is {prior.get('result', '?')}"
+                         + (f", {meaning}." if meaning else "."))
         uncertain = [k for k in issuer.get("attempted_offers", []) if k not in {a["key"] for a in mine}]
         if uncertain:
-            notes.append(f"{bank}: {len(uncertain)} click(s) not verified; not retried.")
+            names = ", ".join(k.split("::")[1] if k.count("::") >= 2 else k[:40] for k in uncertain[:3])
+            notes.append(f"{bank}: {len(uncertain)} click(s) not confirmed ({names}); not retried. "
+                         "The next run checks whether they stuck.")
         if issuer.get("deferred"):
             notes.append(f"{bank}: {len(issuer['deferred'])} offer(s) left for shopping time (timed/link/slot).")
         if issuer.get("already_active"):
             notes.append(f"{bank}: {len(issuer['already_active'])} offer(s) already active; no new activation.")
         if issuer.get("review_note"):
             notes.append(f"{bank} review: {issuer['review_note'][:400]}")
-        if issuer.get("bonus_review"):
-            review = issuer["bonus_review"]
+        review = issuer.get("bonus_review")
+        last = previous["issuers"].get(name, {}).get("bonus_review") or {}
+        if review and not (last.get("month") == review.get("month") and last.get("status") == review.get("status")):
+            # Shown once per month and status, not every night the same reminder stands.
             notes.append(f"{bank} bonus review {review.get('month', '')}: {review.get('status', '')}"
                          + (f" — {review['note']}" if review.get("note") else ""))
         for used in issuer.get("selector_overrides", []):
@@ -1334,7 +1514,7 @@ def render(data, limit=LIMIT):
         lines_by_issuer[name] = (summary_index, groups)
     # Statuses above already explain these; list only the other unresolved failures.
     explained = {"skipped_budget", "mfa", "login fields hidden", "sign-out not verified", "interstitial_blocked",
-                 "deals_not_loaded", cards_journal.INCOMPLETE}
+                 "deals_not_loaded", "held_mfa", cards_journal.INCOMPLETE}
     for failure in data["failures"]:
         if isinstance(failure, dict) and not failure.get("resolved") and failure.get("reason") not in explained:
             notes.append(f"Issue: {failure.get('issuer', '?')} {failure.get('reason', '')}"

@@ -209,11 +209,17 @@ class FakePage:
             self.amex_clicks.append(i)
             text, verifies = self.amex_tiles[i]
             if verifies:
-                self.amex_counter += 1
+                # "silent": Amex took it (the tile leaves the list) but the counter never moved.
+                if verifies != "silent":
+                    self.amex_counter += 1
                 self.amex_tiles.pop(i)
+                self.amex_last = None
             return True
         if starts(expr, cb.AMEX_VERIFY_JS):
-            return {"added": self.amex_counter}
+            button = None if self.amex_last is None else {"text": "Add to Card", "aria": "", "disabled": False}
+            return {"added": self.amex_counter, "button": button, "dialog": getattr(self, "amex_dialog", "")}
+        if starts(expr, cb.AMEX_LIST_JS):
+            return {"added": self.amex_counter, "loading": False, "tiles": [t for t, _ in self.amex_tiles]}
         raise AssertionError("unexpected js: " + expr[:80])
 
     def chase_js(self, expr):
@@ -450,13 +456,34 @@ class AmexActivationTests(BankTestCase):
         self.assertEqual(len(self.data()["activations"]), 2)
         self.assertTrue(self.data()["issuers"]["amex"]["offers_done"])
 
-    def test_stops_on_first_unverified_click(self):
+    def test_skips_one_unverified_click_and_keeps_going(self):
         page, bank = self.logged_in("amex")
+        page.amex_dialog = "Something went wrong"
         page.amex_tiles = [("Shop A\n10% back", False), ("Shop B\n$5 back", True)]
         result = bank.activate()
+        self.assertEqual((result["status"], result["activated"], result["uncertain"]), ("exhausted", 1, 1))
+        self.assertEqual(page.amex_clicks, [0, 1])
+        amex = self.data()["issuers"]["amex"]
+        self.assertEqual(amex["uncertain_offers"], ["Platinum Card® ••••03005::Shop A::10% back"])
+        self.assertNotIn("offers_done", amex)
+        self.assertEqual(amex["unverified_clicks"][0]["dialog"], "Something went wrong")
+        self.assertEqual(self.data()["activations"][0]["proof"], "counter")
+
+    def test_stops_after_two_unverified_clicks_in_a_row(self):
+        page, bank = self.logged_in("amex")
+        page.amex_tiles = [("Shop A\n10% back", False), ("Shop B\n$5 back", False), ("Shop C\n$1 back", True)]
+        result = bank.activate()
         self.assertEqual((result["status"], result["activated"]), ("unverified", 0))
-        self.assertEqual(page.amex_clicks, [0])
+        self.assertEqual(page.amex_clicks, [0, 1])
         self.assertTrue(self.data()["issuers"]["amex"]["pending_offer"])
+
+    def test_offer_leaving_the_add_list_counts_when_the_counter_does_not_move(self):
+        page, bank = self.logged_in("amex")
+        page.amex_tiles = [("Shop A\n10% back", "silent"), ("Shop B\n$5 back", True)]
+        result = bank.activate()
+        self.assertEqual((result["status"], result["activated"]), ("exhausted", 2))
+        self.assertEqual([a["proof"] for a in self.data()["activations"]], ["left add list", "counter"])
+        self.assertTrue(self.data()["issuers"]["amex"]["offers_done"])
 
     def test_never_clicks_an_attempted_key(self):
         page, bank = self.logged_in("amex")
@@ -919,7 +946,7 @@ class RoundupTests(BankTestCase):
         self.assertIn("Sapphire (...1111) — 1 activated\n  • Shop — 10% back", text)
         self.assertIn("Prime (...2222) — 1 activated\n  • Shop — 10% back", text)
         self.assertIn("Amex Platinum (...3333): 1 activated [partial]\n  • Other — $5 back", text)
-        self.assertIn("1 click(s) not verified", text)
+        self.assertIn("1 click(s) not confirmed", text)
         self.assertIn("blocked_mfa", text)
         self.assertNotIn("nothing new", text)
         self.assertIn("Total: 3 activated.", text)
