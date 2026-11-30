@@ -69,3 +69,19 @@ class DealsShimJsTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipUnless(shutil.which("node"), "node not installed")
+class PageScriptSyntaxTests(unittest.TestCase):
+    """Every JS template in cards_browser parses (2026-11-30: a Python '\\n' became a raw newline inside a JS
+    string, so DEALS_PROBE_JS threw and the BofA test run reported the Deals site as not reached)."""
+
+    def test_all_page_scripts_parse(self):
+        import cards_browser as cb
+        for name in [n for n in dir(cb) if n.endswith("_JS") and isinstance(getattr(cb, n), str)]:
+            source = getattr(cb, name).replace("%s", "null")
+            with self.subTest(name=name):
+                out = subprocess.run(["node", "-e", "new Function(process.argv[1])", "return " + source if
+                                      not source.lstrip().startswith(("const ", "[", "document")) else source],
+                                     capture_output=True, text=True)
+                self.assertEqual(out.returncode, 0, out.stderr[-400:])

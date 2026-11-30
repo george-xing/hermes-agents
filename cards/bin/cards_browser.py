@@ -392,7 +392,7 @@ DEALS_PROBE_JS = """(() => {
   const loading = (body.match(/^Loading (?!more offers).+$/gm) || []).map((l) => l.slice(8).trim()).slice(0, 12);
   // Upside gas/grocery tiles have no /offers/ detail link (2026-11-30: 3 of 112 tiles), so list them here.
   const upside = [...document.querySelectorAll('[data-testid^="gridUpsideOfferTile-"],[data-testid^="small-upside-offer-"]')]
-    .map((e) => (e.innerText || '').trim().split('\n').map((l) => l.trim()).filter(Boolean).slice(0, 4).join(' | ').slice(0, 120))
+    .map((e) => (e.innerText || '').trim().split('\\n').map((l) => l.trim()).filter(Boolean).slice(0, 4).join(' | ').slice(0, 120))
     .slice(0, 20);
   return {origin: location.origin, tiles, loading, upside,
           empty: /no offers found|don.t have any activated offers/i.test(body),
