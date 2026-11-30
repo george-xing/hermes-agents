@@ -390,7 +390,11 @@ DEALS_PROBE_JS = """(() => {
   const tiles = document.querySelectorAll('[data-testid^="offerTile-"],[data-testid^="gridUpsideOfferTile-"],'
     + '[data-testid^="small-upside-offer-"]').length;
   const loading = (body.match(/^Loading (?!more offers).+$/gm) || []).map((l) => l.slice(8).trim()).slice(0, 12);
-  return {origin: location.origin, tiles, loading,
+  // Upside gas/grocery tiles have no /offers/ detail link (2026-11-30: 3 of 112 tiles), so list them here.
+  const upside = [...document.querySelectorAll('[data-testid^="gridUpsideOfferTile-"],[data-testid^="small-upside-offer-"]')]
+    .map((e) => (e.innerText || '').trim().split('\\n').map((l) => l.trim()).filter(Boolean).slice(0, 4).join(' | ').slice(0, 120))
+    .slice(0, 20);
+  return {origin: location.origin, tiles, loading, upside,
           empty: /no offers found|don.t have any activated offers/i.test(body),
           expired: /session (has )?expired/i.test(body)};
 })()"""
@@ -1175,8 +1179,9 @@ class Bank:
         this navigation alone (removed in ``finally``). Returns {status, reached, tiles, sections_loading,
         reason}; deals_ready and deals_empty set offers_page_verified for the agent's classification.
         """
-        result = lambda status, reached=False, tiles=0, loading=(), reason="": self._done("open_deals", {
-            "status": status, "reached": reached, "tiles": tiles, "sections_loading": list(loading), "reason": reason})
+        result = lambda status, reached=False, tiles=0, loading=(), reason="", upside=(): self._done("open_deals", {
+            "status": status, "reached": reached, "tiles": tiles, "sections_loading": list(loading), "reason": reason,
+            **({"upside_tiles": list(upside)} if upside else {})})
         state = self._state()
         if self.issuer != "bofa":
             return result("refused", reason="only BofA has a Deals site")
@@ -1246,15 +1251,15 @@ class Bank:
                     removed = False  # Recorded; the shim only ever acts on the hidden Deals host.
                 self.journal.issuer(self.issuer, deals_shim_removed=removed)
             self.journal.issuer(self.issuer, deals_scroll_visits=scroll_visits)
-        tiles, loading = probe.get("tiles", 0), probe.get("loading", [])
+        tiles, loading, upside = probe.get("tiles", 0), probe.get("loading", []), probe.get("upside", [])
         if diag:
             self.journal.issuer(self.issuer, deals_diag=diag)
         if verdict in ("ready", "empty") or (tiles and verdict == "loading"):
             self.journal.issuer(self.issuer, offers_page_verified=True,
-                                deals={"tiles": tiles, "sections_loading": loading})
+                                deals={"tiles": tiles, "sections_loading": loading, "upside_tiles": upside})
             status = "deals_empty" if verdict == "empty" else "deals_ready"
             reason = "some sections still loading" if loading else ""
-            return result(status, reached=True, tiles=tiles, loading=loading, reason=reason)
+            return result(status, reached=True, tiles=tiles, loading=loading, reason=reason, upside=upside)
         reason = {"expired": "Deals session expired", "not_there": "did not reach the Deals site",
                   "loading": "sections still loading", "unclear": "no offer tiles or empty state"}[verdict]
         self.journal.fail(self.issuer, "deals_not_loaded", status="partial",

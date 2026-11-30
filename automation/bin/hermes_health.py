@@ -236,6 +236,10 @@ def quiet_known(report, store=ALERTED, now=None, record=True):
 
 
 BANKS = {"chase": "Chase", "amex": "Amex", "bofa": "BofA"}
+# How maintenance's own notes may name a bank; a note that does replaces the automatic line for it.
+BANK_ALIASES = {"chase": ("chase",), "amex": ("amex", "american express"), "bofa": ("bofa", "bank of america")}
+# Follow-on failures that only restate that a bank didn't finish (cards_browser.CONSEQUENTIAL_FAILURES).
+CONSEQUENTIAL = {"offers not finished before sign-out", "sign-out not verified", "issuer incomplete"}
 JOB_LABELS = {"cards": "Card offers", "twitter": "Twitter digest", "agentmail": "AgentMail"}
 JOB_ISSUES = {
     "scheduler_failed": "last run failed", "execution_failed": "last run failed",
@@ -276,8 +280,10 @@ def _issuer_line(name, issuer, issues, journal, streaks):
     else:
         reasons = [f.get("reason") for f in journal.get("failures", [])
                    if isinstance(f, dict) and f.get("issuer") == name and not f.get("resolved")
-                   and f.get("reason") and f.get("reason") != f.get("status")]
-        what = reasons[0] if reasons else ("finished" if status == "completed" else "didn't finish")
+                   and f.get("reason") and f.get("reason") != f.get("status") and f.get("reason") not in CONSEQUENTIAL]
+        note = str(issuer.get("review_note") or "").strip()[:160].rstrip(" .")
+        what = reasons[0] if reasons else ("finished" if status == "completed" else
+                                           f"review didn't finish: {note}" if note else "didn't finish")
     details = [what] if status != "completed" or not issues else []
     if name + "_uncertain_click" in issues:
         offer = str(issuer.get("pending_offer", "")).split("::")
@@ -287,8 +293,9 @@ def _issuer_line(name, issuer, issues, journal, streaks):
         details.append("not every card checked")
     if name + "_signout_unverified" in issues and action is None:
         details.append("sign-out not confirmed")
-    streak = streaks.get(f"{name}={status}") or streaks.get(f"{name}_incomplete") \
-        or next((streaks[i] for i in issues if i in streaks), None)
+    # The longest matching streak: "partial" may be new tonight while the bank hasn't finished in weeks.
+    candidates = [streaks.get(f"{name}={status}"), streaks.get(f"{name}_incomplete")] + [streaks.get(i) for i in issues]
+    streak = max((c for c in candidates if c), key=lambda c: c.get("nights", 0), default=None)
     when = _streak_text(streak)
     if action:
         return True, f"{bank} {what} ({when}). {action}"
@@ -319,7 +326,10 @@ def render_brief(report, journal=None, notes=None, now=None):
             issuers = journal.get("issuers", {})
             # card_issues() already names every unfinished bank (and leaves out a known BofA hold).
             names = sorted({i.split("_", 1)[0] for i in issues if i.split("_", 1)[0] in BANKS})
+            written = " ".join(needs + fixed + proposed + failing).lower()
             for name in names:
+                if any(alias in written for alias in BANK_ALIASES[name]):
+                    continue  # Maintenance already explained this bank in its own words: one problem, one line.
                 mine = [i for i in issues if i.startswith(name + "_")]
                 needs_george, line = _issuer_line(name, issuers.get(name, {}), mine, journal, streaks)
                 (needs if needs_george else failing).append(line)

@@ -752,6 +752,15 @@ class DealsTests(BankTestCase):
                          {"Brands You'll Love": 1, "Local Dining Deals": 1})
         self.assertFalse(self.data()['issuers']['bofa'].get('offers_done'))
 
+    def test_upside_tiles_without_detail_links_are_listed(self):
+        page, bank = self.signed_in_bofa()
+        page.deals_probes = [dict(self.loading(tiles=112), upside=["Activate | BP | Gas | 13¢/gal Cash back"])]
+        result = bank.open_deals()
+        self.assertEqual((result['status'], result['upside_tiles']),
+                         ('deals_ready', ["Activate | BP | Gas | 13¢/gal Cash back"]))
+        self.assertEqual(self.data()['issuers']['bofa']['deals']['upside_tiles'],
+                         ["Activate | BP | Gas | 13¢/gal Cash back"])
+
     def test_stuck_section_does_not_starve_later_sections_or_extend_deadline(self):
         page, bank = self.signed_in_bofa()
         page.deals_probes = [self.loading('Brands', 'Dining', 'Activated', tiles=10)]

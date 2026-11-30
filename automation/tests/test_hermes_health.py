@@ -292,11 +292,30 @@ class BriefTests(unittest.TestCase):
         self.assertTrue(text.startswith("🔧 **Hermes maintenance, Sun Nov 29**: 1 needs you, 1 still failing"))
         needs, failing = text.split("**Needs you**")[1].split("**Still failing")
         self.assertIn("BofA stopped at identity verification (12 nights in a row, since Nov 18). Log in once", needs)
-        self.assertIn("Amex: offers not finished before sign-out, click on Embark not confirmed (first night).", failing)
+        self.assertIn("Amex: didn't finish, click on Embark not confirmed (first night).", failing)
         self.assertIn("Tonight's run checks whether it was added", failing)
         self.assertTrue(text.endswith("✅ Healthy: AgentMail, Twitter digest"))
         for jargon in ("journal", "replay", "reconcil", "CRON_FAILURE", "validation"):
             self.assertNotIn(jargon, text)
+
+    def test_a_bank_maintenance_already_explained_is_one_line(self):
+        journal = night(30, bofa={"status": "partial", "login_submissions": 1, "sign_out": "verified"})
+        journal["failures"] = [{"issuer": "bofa", "reason": "offers not finished before sign-out"}]
+        notes = {"still_failing": ["Bank of America review remains incomplete: 3 tiles weren't classified."]}
+        text = health.render_brief(self.report(health.card_issues(journal)), journal, notes, now=self.WHEN)
+        self.assertIn(": 1 still failing", text.splitlines()[0])
+        self.assertNotIn("BofA:", text)
+
+    def test_uses_the_longest_streak_and_the_review_note(self):
+        journal = night(30, bofa={"status": "partial", "login_submissions": 1, "sign_out": "verified",
+                                  "review_note": "3 tiles without detail links were not classified."})
+        journal["failures"] = [{"issuer": "bofa", "reason": "offers not finished before sign-out"}]
+        streaks = {"bofa=partial": {"nights": 1, "since": "2026-11-30"},
+                   "bofa_incomplete": {"nights": 32, "since": "2026-10-30"}}
+        text = health.render_brief(self.report(health.card_issues(journal), streaks=streaks), journal, now=self.WHEN)
+        self.assertIn("BofA: review didn't finish: 3 tiles without detail links were not classified "
+                      "(32 nights in a row, since Oct 30).", text)
+        self.assertNotIn("offers not finished before sign-out", text)
 
     def test_agent_notes_fill_fixed_and_proposed(self):
         notes = {"fixed": ["AgentMail: reinstalled its SDK; the rerun passed."],
