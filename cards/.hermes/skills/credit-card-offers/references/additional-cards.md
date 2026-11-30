@@ -101,7 +101,11 @@ evidence and leave the issuer partial. Missing terms on the hub alone are a
 reason to open the details, not a reason to end the review.
 
 Alaska branding may appear as Atmos Rewards: verify the card and masked last
-four. Travel merchants may exclude travel co-branded cards. If enrollment,
+four. George confirmed on 2026-11-30 that the Atmos Rewards Ascent Visa
+Signature (…2567) is his only Bank of America card, so an offer on this
+login's Deals site is for that card unless its terms name another card or
+exclude co-branded travel cards. Do not leave the review partial only because a
+detail page doesn't repeat the card. Travel merchants may exclude travel co-branded cards. If enrollment,
 account linking, location permission or unrelated consent is required, report
 the action needed; do not change preferences to expose more offers.
 
@@ -112,6 +116,7 @@ Classify each offer from its current terms **before** any click:
 | Ordinary card-linked; activation required; no activation-relative timer or shared slot limit | Activate once with `activate_one`, verify an explicit Activated / Ready to use state. |
 | Auto Activated / already active | No click; reported separately from new activations. |
 | Daily Essentials, short activation-relative timer, or limited activation slots | Defer until the user is shopping; never bulk activate overnight or deactivate existing deals. |
+| Upside gas/grocery tile (no `/offers/` link; listed in `open_deals()`'s `upside_tiles`, e.g. "Activate \| BP \| Gas \| 13¢/gal") | Per-visit claim at a station or store: defer each with reason "Upside per-visit offer" without clicking. They count as classified. |
 | Shop Now / Must Use Link / merchant-fulfilled / coupon | Report useful new requirements; visiting a link is not an activation. Do not shop. |
 | Unclear terms or card eligibility | Do not activate; record what needs clarification. |
 
